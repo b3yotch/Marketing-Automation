@@ -70,6 +70,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from observability import observability as obs  # noqa: E402
+from app.agents.image_generation.utils import slugify_url  # noqa: E402
 from app.core.manifest import (  # noqa: E402
     ManifestWriter,
     default_manifest_path,
@@ -171,6 +172,30 @@ def _apply_approvals(urls: list[str], approvals_path: Path) -> list[str]:
     return approved
 
 
+async def _regenerate_empty_video(
+    url: str,
+    result: ProductRunResult,
+    checkpointer,
+    run_one,
+    prefix: str,
+) -> ProductRunResult:
+    """Retry a product whose video stage finished with zero videos.
+
+    Every theme failing still leaves an empty `videos` output in the
+    LangGraph checkpoint, which makes a plain re-run short-circuit as
+    "already complete". Clearing only the video thread keeps images and
+    selection, so the retry costs one video pass, not a full rerun.
+    """
+    if not (result.ok and not result.videos_generated):
+        return result
+    print(
+        f"{prefix}⚠ 0 videos - clearing the video checkpoint and regenerating\n",
+        flush=True,
+    )
+    await checkpointer.adelete_thread(f"videos:{slugify_url(url)}")
+    return await run_one(url, prefix, fresh=False)
+
+
 def _print_summary(results: list[ProductRunResult], total: int, elapsed: float, out_path: Path) -> None:
     print(f"\n{'=' * 70}\nVIDEO RUN SUMMARY\n{'=' * 70}")
 
@@ -200,6 +225,7 @@ def _print_summary(results: list[ProductRunResult], total: int, elapsed: float, 
         print(f"\n⚠ {len(empty)} product(s) completed with zero videos:")
         for r in empty:
             print(f"  {r.url}")
+        print("  (each was retried once after clearing its video checkpoint)")
 
     if failed:
         print("\nFailures:")
@@ -300,19 +326,25 @@ async def main() -> None:
     try:
         with ManifestWriter(out_path) as manifest:
             async with open_checkpointer(LANGGRAPH_CHECKPOINT_DB) as checkpointer:
-                for i, url in enumerate(urls, start=1):
-                    prefix = f"[{i}/{len(urls)}] "
-                    print(f"{prefix}{url}", flush=True)
-
-                    result = await run_product(
+                async def run_one(url: str, prefix: str, fresh: bool) -> ProductRunResult:
+                    return await run_product(
                         url,
                         stop_after="videos",
-                        fresh=args.fresh,
+                        fresh=fresh,
                         checkpointer=checkpointer,
                         verbose=args.verbose,
                         prefix=prefix,
                         run_label="video",
                         session_id=out_path.stem,
+                    )
+
+                for i, url in enumerate(urls, start=1):
+                    prefix = f"[{i}/{len(urls)}] "
+                    print(f"{prefix}{url}", flush=True)
+
+                    result = await run_one(url, prefix, args.fresh)
+                    result = await _regenerate_empty_video(
+                        url, result, checkpointer, run_one, prefix
                     )
 
                     results.append(result)
