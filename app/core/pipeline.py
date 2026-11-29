@@ -246,6 +246,8 @@ async def run_product(
     prefix: str = "",
     run_label: str = "batch",
     session_id: str | None = None,
+    theme_allowlist: list[str] | None = None,
+    theme_overrides: dict[str, str] | None = None,
 ) -> ProductRunResult:
     """
     Runs stages 1..`stop_after` for one URL and returns what happened.
@@ -257,6 +259,12 @@ async def run_product(
     in Langfuse's UI/filters - it has no effect when tracing isn't
     configured. `session_id` groups the traces of one command invocation
     into a Langfuse session (the scripts pass the manifest's file stem).
+    `theme_allowlist` / `theme_overrides` carry observability/review.py's
+    per-theme decisions into Agent 6 through the graph config: a setting
+    absent from the allowlist is skipped (its image was rejected), and an
+    override replaces Agent 5's pick with the image the reviewer chose.
+    Both are keyed by source_setting; None/{} means "no review, use Agent 5
+    for every theme".
     """
     if stop_after not in STAGE_ORDER:
         raise ValueError(f"stop_after must be one of {STAGE_ORDER}, got {stop_after!r}")
@@ -552,7 +560,17 @@ async def run_product(
 
             # ---- Stage 6: Video Generation ----------------------------------
             video_graph = build_video_generation_graph(checkpointer=lg_checkpointer)
-            video_config = {"configurable": {"thread_id": f"videos:{slugify_url(url)}"}}
+            # Review decisions go in the config, not the state: config is
+            # applied on every invoke, including the ainvoke(None) a resumed
+            # thread uses, so a per-theme decision still takes effect when
+            # the theme loop continues mid-product.
+            video_config = {
+                "configurable": {
+                    "thread_id": f"videos:{slugify_url(url)}",
+                    "theme_allowlist": theme_allowlist,
+                    "theme_overrides": theme_overrides or {},
+                }
+            }
 
             obs.begin_stage(trace, "videos")
             t = time.perf_counter()
@@ -560,7 +578,11 @@ async def run_product(
                 v = await run_checkpointed(
                     video_graph,
                     video_config,
-                    {"prompts": prompts, "selection": selection, "retries": 0},
+                    {
+                        "prompts": prompts,
+                        "selection": selection,
+                        "retries": 0,
+                    },
                     "videos",
                 )
             except Exception as exc:
