@@ -53,20 +53,44 @@ def test_long_prompt_fits_226_tokens_and_keeps_the_motion():
     assert fitted.startswith("The opening frame")
 
 
+def _comfy_batches(tokenizer, text: str, max_length: int = 226) -> list[list[int]]:
+    """Mirror SDTokenizer.tokenize_with_weights for T5.
+
+    ComfyUI tokenizes each whitespace-separated word separately, strips each
+    word's end token, packs words into max_length-token batches, appends an
+    end token, and pads. More than one batch is exactly the "got 452"
+    failure (two padded 226-token batches).
+    """
+    batches: list[list[int]] = [[]]
+    for word in text.split():
+        t_group = tokenizer.encode(word).ids[:-1]
+        is_large = len(t_group) >= 8
+        while t_group:
+            if len(t_group) + len(batches[-1]) > max_length - 1:
+                remaining = max_length - len(batches[-1]) - 1
+                if is_large:
+                    batches[-1].extend(t_group[:remaining])
+                    batches[-1].append(1)
+                    t_group = t_group[remaining:]
+                else:
+                    batches[-1].append(1)
+                batches.append([])
+            else:
+                batches[-1].extend(t_group)
+                t_group = []
+    batches[-1].append(1)
+    return batches
+
+
 @requires_tokenizer
 def test_comfy_style_tokenization_also_fits():
-    # ComfyUI tokenizes each whitespace-separated word separately, strips
-    # each word's end token, then appends one end token. That normally
-    # matches whole-text tokenization, but the wrapper enforces this count.
     tokenizer = prompt_budget._tokenizer()
     fitted, _ = fit_video_prompt(LONG_SCENE, MOTION)
 
-    ids: list[int] = []
-    for word in fitted.split():
-        ids.extend(tokenizer.encode(word).ids[:-1])
-    ids.append(1)
+    batches = _comfy_batches(tokenizer, fitted)
 
-    assert len(ids) <= 226
+    assert len(batches) == 1
+    assert len(batches[0]) <= 226
 
 
 @requires_tokenizer
