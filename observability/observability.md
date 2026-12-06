@@ -12,7 +12,7 @@ bulk-processing layer were built:
    from an 8-hour batch.
 2. **Human-in-the-loop (HITL) review** - a gate between Agent 5 (Image
    Selection) and Agent 6 (Video Generation) where a person looks at what
-   Agent 5 picked and approves or rejects each product before ~33 GPU-
+   Agent 5 picked and approves or rejects each product before ~15-28 GPU-
    minutes are spent on it. The approve/reject decision is recorded as a
    score on the *same trace* that recorded what the pipeline did, which is
    what turns a one-off approval log into the start of an eval dataset.
@@ -232,6 +232,24 @@ Names: `research`, `creative`, `prompts`, `images`, `selection`, `videos`.
 | Extras | `model_used` (creative, prompts); `total_images`, `themes` (images); `videos_generated` (videos) |
 | `comfy` metadata | For `images`/`videos` stages that ran ComfyUI jobs in this process: the stage's usage summary (jobs, ok/timed-out/failed, GPU seconds, wasted GPU seconds, waste %, retries, energy, duty cycle, unreconciled jobs). Absent when the stage ran no jobs (e.g. a thread that was already complete), so zero jobs is not a failure. |
 | Level | `DEFAULT` on success, `ERROR` on failure, with the error text as `status_message` |
+
+### Checkpoint hits and why reruns are fast
+
+A completed stage is served from its checkpoint, not recomputed. The
+pipeline prints `↺ checkpoint` for it and `log_stage` records `cached=true`
+with a ~0 duration; `elapsed_seconds` keeps the stage's original compute
+time so a trace still shows what the work cost. This is the main reason a
+rerun is much faster than a cold run.
+
+Latest sweater run (2026-12-06): research was a checkpoint hit; the batch
+through selection took 304.5s (guardrails 13.1s, creative 9.7s, prompts
+38.0s, images 207.2s for 5 images, selection 35.1s). A second pass through
+selection reported `↺ checkpoint` for research, guardrails, creative,
+prompts, images, and selection, so the finished images stage was not
+recomputed. The video pass then took 923.7s (922.7s stage) for 2 videos,
+with 0 retries - the third theme was `skipped_not_approved`. The jeans
+product produced 3 videos in 1,662.0s. On a rerun, the only new GPU work is
+the stage that had not finished.
 
 ### Scores
 
@@ -537,6 +555,10 @@ judgment.
 - `review.py`, end to end in a stand-in project: flagged-only opening,
   `v`, `--open-all`, `--no-open`, a missing selection checkpoint, and
   resume with the last-row-wins approvals file.
+- Real end-to-end timings on the target machine: the latest sweater run's
+  batch through selection took 304.5s, its video pass took 923.7s for 2
+  videos, and checkpoint hits showed `cached=true` with a ~0 span duration.
+  The jeans product produced 3 videos in 1,662.0s.
 
 **Verified for the ComfyUI usage work (sandbox: Linux, Python 3.12,
 `langfuse==5.0.2`, `langgraph-checkpoint 4.3.1`; fake ComfyUI and fake

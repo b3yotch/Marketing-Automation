@@ -7,16 +7,16 @@ same `run_product()` the batch runner calls, with `stop_after="videos"`
 and nothing else special. There is no "resume from stage 5" logic here,
 because there doesn't need to be: for a URL the batch already took through
 Agent 5, stages 1-5 are all checkpoint hits and Agent 6 is the only thing
-that actually executes (~33 min). For a URL that was never run, or that
-failed partway, the same call simply computes whatever is missing first
-and then does the video - which is exactly the behavior you'd want from
-"generate a video for this URL" and is inherited free from checkpointing
-rather than implemented here.
+that actually executes (~15 min for 2 approved themes, ~28 min for 3).
+For a URL that was never run, or that failed partway, the same call simply
+computes whatever is missing first and then does the video - which is
+exactly the behavior you'd want from "generate a video for this URL" and
+is inherited free from checkpointing rather than implemented here.
 
 So the cost of a row varies by how much of it already exists, and that's
 fine and invisible:
-    selection-complete URL  -> ~33 min  (Agent 6 only)
-    never-run URL           -> ~42 min  (full pipeline)
+    selection-complete URL  -> ~15-28 min  (Agent 6 only)
+    never-run URL           -> ~20-42 min  (full pipeline, then video)
     failed-at-scrape URL    -> fails again, fast, and the batch continues
 
 Three ways to say which products:
@@ -88,9 +88,9 @@ from app.core.pipeline import (  # noqa: E402
 )
 
 # Measured on the target hardware (RTX 3050 6GB, 41 frames, 20 steps):
-# ~1964s for 2 videos in a real full-pipeline run. Used only to print an
-# estimate before committing - nothing depends on it being exact.
-SECONDS_PER_PRODUCT_ESTIMATE = 2000.0
+# 923.7s for 2 videos and 1,662.0s for 3 in the latest runs. Used only to
+# print an estimate before committing - nothing depends on it being exact.
+SECONDS_PER_PRODUCT_ESTIMATE = 1300.0
 
 
 def _fmt_duration(seconds: float) -> str:

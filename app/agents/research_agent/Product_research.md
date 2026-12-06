@@ -108,6 +108,21 @@ stealth frameworks, session persistence, or authenticated user sessions. Those
 concerns are outside the scope of this scraper and are intentionally not
 handled by the extraction layer.
 
+**Follow-up: a Shopify JSON fallback for challenge pages.** The storefront
+later started returning a bot challenge ("Verify your browser", ~95
+characters of visible text) instead of the product page, so the extraction
+model had no title to work from. Shopify stores expose the same product
+record at `/products/<handle>.json` without the storefront challenge.
+`scraper.py` now falls back to that endpoint when the rendered page either
+contains a known challenge marker or has under 200 characters of visible
+text, and converts the JSON into the same `ScrapedProductData` shape:
+JSON-LD product data plus visible text from title, vendor, product type,
+tags, description, options, and variants. The fallback is deliberately
+quiet - a non-Shopify URL, a non-200 response, or malformed JSON returns
+`None`, and the original scrape result or error stands. This fixed both
+real product URLs used in the latest run; it does not bypass enterprise
+anti-bot systems on non-Shopify stores (still the deferred item above).
+
 ### 4. Lazy-loaded content that no fixed wait can solve
 
 Reviews kept coming back empty on a site that clearly had them (JSON-LD

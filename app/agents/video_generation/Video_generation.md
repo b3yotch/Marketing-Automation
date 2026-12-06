@@ -156,7 +156,13 @@ theme that already failed once - worth deciding deliberately rather than
 assuming image's retry philosophy carries over unchanged.
 
 A real full pipeline run later measured this stage at **1963.87s (~33
-minutes)** for 2 videos, in line with the per-attempt estimate above.
+minutes)** for 2 videos, in line with the per-attempt estimate above. The
+latest run measured **918.7s (~15.3 minutes)** for 2 videos (465.1s and
+453.6s, 0 retries). That run only attempted the two themes approved at
+review, and its prompts all fit the 226-token window (Challenge 10); the
+earlier 1,963.87s figure was a cold full run. Checkpoint reuse is what
+removes the upstream stages from a rerun - the video stage itself still
+pays for each approved theme.
 
 ### 3. `num_frames` turned out to be a real runtime parameter - correcting an assumption made back in Agent 3
 
@@ -329,7 +335,8 @@ file rather than a targeted edit.
 ### 9. LangGraph-native checkpointing added, given how expensive a partial loss actually is here
 
 This agent's own measured cost (Challenge 2: up to ~4500s per attempt,
-~1964s for a real 2-video run) makes it one of two stages (with Agent 4)
+1,963.87s for the first cold 2-video run, 918.7s for the latest 2-video
+run) makes it one of two stages (with Agent 4)
 where losing partial progress to a crash is genuinely expensive - unlike
 Agents 1-3 and Agent 5, where redoing a whole stage from zero costs little.
 
@@ -346,6 +353,30 @@ at import time stays uncheckpointed, for any caller that doesn't need
 resumability - the pipeline runner builds its own checkpointed instance
 separately, since the checkpointer's connection lifecycle belongs to
 whoever's actually running the pipeline.
+
+### 10. The T5 text encoder rejects overlong prompts, so fit them before queueing
+
+ComfyUI's CogVideoX text-encode node hard-codes `max_tokens = 226` and does
+not truncate. A longer prompt is split into 226-token chunks, padded, and
+then rejected with `Prompt is too long, max tokens supported is 226 or
+less, got 452` - before the sampler runs, so the whole attempt is wasted.
+The prompts that triggered this were 1,204 and 1,076 characters (286 and
+273 T5 tokens), both under the old 1,200-character check, which is why a
+character count was not a safe proxy.
+
+`prompt_budget.py` now fits the combined scene + motion prompt with the
+same T5 tokenizer ComfyUI uses (`comfy/text_encoders/t5_tokenizer/
+tokenizer.json`, auto-discovered or set via
+`comfyui_video_t5_tokenizer_path`). It preserves the motion description,
+trims the scene to fit, and mirrors ComfyUI's own per-word packing so the
+regression test fails on exactly the two-batch `got 452` case. The
+character budget (`comfyui_video_max_prompt_chars_fallback`, default 700)
+is only a conservative fallback when the tokenizer cannot be found.
+
+Measured on the latest sweater run: prompts that started at 286 and 273
+tokens fitted to 224 and 225, both in one 226-token batch, and both videos
+completed with 0 retries. The jeans run fitted 237/223/265-token prompts
+to 226/223/225 and produced 3 videos.
 
 ## Deliberately deferred (not gaps, decisions)
 

@@ -33,8 +33,9 @@ property it inherits by not getting in the way of one that already exists.
 
 `stop_after` defaults to "selection", not "videos", because that is now
 the normal end of the pipeline: video generation is a separate, opt-in
-second pass (~33 min/product on the target hardware) run against a chosen
-subset, not something a bulk run should ever decide to spend on by itself.
+second pass (~15-28 min/product on the target hardware) run against a
+chosen subset, not something a bulk run should ever decide to spend on by
+itself.
 
 Guardrails (`research_agent/guardrails.py`) run as a gate between Stage 1
 and Stage 2, never as a seventh stage: a product that fails page validity

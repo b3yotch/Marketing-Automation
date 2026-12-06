@@ -15,14 +15,19 @@ most modern product pages render key content (price, reviews) via JS.
 from __future__ import annotations
 
 import json
+import logging
 import re
 import time
+from urllib.parse import urlparse
 
+import requests
 from bs4 import BeautifulSoup
 from playwright.async_api import async_playwright
 
 from app.core.config import settings
 from app.agents.research_agent.schema import ScrapedProductData
+
+logger = logging.getLogger(__name__)
 
 # Common selectors where review text tends to live. Best-effort, not exhaustive -
 # sites without matching selectors just fall back to whatever's in visible_text.
@@ -171,6 +176,146 @@ async def _scroll_to_trigger_lazy_content(page) -> None:
         pass
 
 
+_CHALLENGE_MARKERS = (
+    "verify your browser",
+    "confirm you're human",
+    "confirm you\u2019re human",
+    "verify you are human",
+    "just a moment",
+    "checking your browser",
+    "attention required",
+    "access denied",
+    "enable javascript and cookies",
+    "captcha",
+)
+
+
+def _shopify_json_url(url: str) -> str | None:
+    """The public product JSON endpoint for a Shopify product URL, if any.
+
+    Shopify stores expose `/products/<handle>.json` without the storefront's
+    bot challenge. It is the same product data the page renders from, so it
+    is a safe fallback when the rendered page is only a challenge screen.
+    """
+    parsed = urlparse(url)
+    match = re.search(r"/products/([^/?#]+)", parsed.path)
+    if not match:
+        return None
+    handle = match.group(1)
+    if handle.endswith(".json"):
+        handle = handle[:-5]
+    return f"{parsed.scheme}://{parsed.netloc}/products/{handle}.json"
+
+
+def _looks_blocked(raw_title: str | None, visible_text: str) -> bool:
+    """True when the page is a bot challenge or too sparse to extract from."""
+    haystack = f"{raw_title or ''} {visible_text}".lower()
+    if any(marker in haystack for marker in _CHALLENGE_MARKERS):
+        return True
+    # A real product page with almost no text is either a JS shell or a
+    # challenge. The Shopify endpoint is cheap to try and fails safely.
+    return len(visible_text.strip()) < 200
+
+
+def _shopify_json_to_scraped(url: str, product: dict) -> ScrapedProductData:
+    title = str(product.get("title") or "").strip()
+    body_html = product.get("body_html") or ""
+    description = BeautifulSoup(body_html, "html.parser").get_text(" ", strip=True)
+    description = re.sub(r"\s+", " ", description).strip()
+    vendor = product.get("vendor")
+    product_type = product.get("product_type")
+    tags = product.get("tags")
+    variants = [v for v in (product.get("variants") or []) if isinstance(v, dict)]
+    options = [o for o in (product.get("options") or []) if isinstance(o, dict)]
+    images = [i for i in (product.get("images") or []) if isinstance(i, dict)]
+
+    image_urls = [img.get("src") for img in images if img.get("src")]
+    prices: list[float] = []
+    for variant in variants:
+        try:
+            prices.append(float(variant.get("price")))
+        except (TypeError, ValueError):
+            continue
+    currency = next(
+        (v.get("price_currency") for v in variants if v.get("price_currency")), None
+    )
+    sku = next((v.get("sku") for v in variants if v.get("sku")), None)
+
+    json_ld: dict = {
+        "@type": "Product",
+        "name": title,
+        "description": description,
+        "brand": {"@type": "Brand", "name": vendor} if vendor else None,
+        "category": product_type,
+        "image": image_urls,
+        "sku": sku,
+    }
+    if prices:
+        json_ld["offers"] = {
+            "@type": "AggregateOffer",
+            "priceCurrency": currency,
+            "lowPrice": f"{min(prices):.2f}",
+            "highPrice": f"{max(prices):.2f}",
+            "offerCount": len(prices),
+        }
+
+    lines = [
+        f"TITLE: {title}",
+        f"VENDOR/BRAND: {vendor or ''}",
+        f"PRODUCT TYPE: {product_type or ''}",
+        f"TAGS: {tags or ''}",
+        f"DESCRIPTION: {description}",
+    ]
+    if options:
+        option_lines = [
+            f"{option.get('name')}: {', '.join(map(str, option.get('values') or []))}"
+            for option in options
+        ]
+        lines.append("OPTIONS: " + "; ".join(option_lines))
+    if variants:
+        lines.append("VARIANTS:")
+        for variant in variants[:20]:
+            lines.append(
+                f"  - {variant.get('title')}: {variant.get('price')} "
+                f"{variant.get('price_currency') or ''} "
+                f"(SKU {variant.get('sku') or 'n/a'})"
+            )
+
+    return ScrapedProductData(
+        url=url,
+        raw_title=title or None,
+        og_image=image_urls[0] if image_urls else None,
+        json_ld_product=json_ld,
+        visible_text="\n".join(lines)[: settings.max_visible_text_chars],
+        review_text="",
+        review_extraction_method="none",
+    )
+
+
+def _fetch_shopify_product(url: str) -> ScrapedProductData | None:
+    """Fetch the Shopify product JSON fallback, or None if this isn't one."""
+    json_url = _shopify_json_url(url)
+    if json_url is None:
+        return None
+    try:
+        response = requests.get(
+            json_url,
+            timeout=settings.scrape_timeout_ms / 1000,
+            headers={
+                "User-Agent": settings.scrape_user_agent,
+                "Accept": "application/json",
+            },
+        )
+        response.raise_for_status()
+        product = response.json().get("product")
+    except Exception as exc:  # noqa: BLE001 - a fallback must fail quietly
+        logger.info("Shopify JSON fallback failed for %s: %s", json_url, exc)
+        return None
+    if not isinstance(product, dict):
+        return None
+    return _shopify_json_to_scraped(url, product)
+
+
 async def scrape_product_page(url: str) -> ScrapedProductData:
     """
     Render `url` with Playwright and return everything the extraction node
@@ -210,6 +355,9 @@ async def scrape_product_page(url: str) -> ScrapedProductData:
         except Exception as exc:
             await context.close()
             await browser.close()
+            fallback = _fetch_shopify_product(url)
+            if fallback is not None:
+                return fallback
             raise RuntimeError(
                 f"Navigation failed after retries: {exc}. If this is a "
                 f"'net::ERR_HTTP2_PROTOCOL_ERROR' or similar connection-level "
@@ -258,7 +406,7 @@ async def scrape_product_page(url: str) -> ScrapedProductData:
         await context.close()
         await browser.close()
 
-    return ScrapedProductData(
+    scraped = ScrapedProductData(
         url=url,
         raw_title=raw_title,
         og_image=_extract_og_image(soup),
@@ -267,3 +415,11 @@ async def scrape_product_page(url: str) -> ScrapedProductData:
         review_text=review_text,
         review_extraction_method=review_extraction_method,
     )
+
+    if _looks_blocked(raw_title, scraped.visible_text):
+        fallback = _fetch_shopify_product(url)
+        if fallback is not None:
+            logger.info("Using Shopify JSON fallback for %s", url)
+            return fallback
+
+    return scraped
