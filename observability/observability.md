@@ -12,7 +12,7 @@ bulk-processing layer were built:
    from an 8-hour batch.
 2. **Human-in-the-loop (HITL) review** - a gate between Agent 5 (Image
    Selection) and Agent 6 (Video Generation) where a person looks at what
-   Agent 5 picked and approves or rejects each product before ~33 GPU-
+   Agent 5 picked and approves or rejects each product before ~15-28 GPU-
    minutes are spent on it. The approve/reject decision is recorded as a
    score on the *same trace* that recorded what the pipeline did, which is
    what turns a one-off approval log into the start of an eval dataset.
@@ -233,6 +233,24 @@ Names: `research`, `creative`, `prompts`, `images`, `selection`, `videos`.
 | `comfy` metadata | For `images`/`videos` stages that ran ComfyUI jobs in this process: the stage's usage summary (jobs, ok/timed-out/failed, GPU seconds, wasted GPU seconds, waste %, retries, energy, duty cycle, unreconciled jobs). Absent when the stage ran no jobs (e.g. a thread that was already complete), so zero jobs is not a failure. |
 | Level | `DEFAULT` on success, `ERROR` on failure, with the error text as `status_message` |
 
+### Checkpoint hits and why reruns are fast
+
+A completed stage is served from its checkpoint, not recomputed. The
+pipeline prints `↺ checkpoint` for it and `log_stage` records `cached=true`
+with a ~0 duration; `elapsed_seconds` keeps the stage's original compute
+time so a trace still shows what the work cost. This is the main reason a
+rerun is much faster than a cold run.
+
+Latest sweater run (2026-12-06): research was a checkpoint hit; the batch
+through selection took 304.5s (guardrails 13.1s, creative 9.7s, prompts
+38.0s, images 207.2s for 5 images, selection 35.1s). A second pass through
+selection reported `↺ checkpoint` for research, guardrails, creative,
+prompts, images, and selection, so the finished images stage was not
+recomputed. The video pass then took 923.7s (922.7s stage) for 2 videos,
+with 0 retries - the third theme was `skipped_not_approved`. The jeans
+product produced 3 videos in 1,662.0s. On a rerun, the only new GPU work is
+the stage that had not finished.
+
 ### Scores
 
 | Score | Written by | Meaning |
@@ -452,10 +470,14 @@ between a batch and its review - which could be hours or days.
 
 ### `scripts/review.py`
 
-Walks every `status=ok` row of a batch manifest and asks for a decision.
+Walks every `status=ok` row of a batch manifest and asks for a decision
+**per theme**, not per product.
 
 1. **Loads Agent 5's checkpointed selection** for the URL
-   (`load_stage(url, "selection", ImageSelectionOutput)`).
+   (`load_stage(url, "selection", ImageSelectionOutput)`), and Agent 4's
+   candidates when that stage is available (it is LangGraph-checkpointed,
+   not JSON-checkpointed, so the fallback is the selected image's own
+   `theme_N` folder, which holds every candidate anyway).
 2. **Prints every theme** with its status and the path of the image it
    chose, plus any scalar score/rationale-like fields on the theme record.
    Those extras are found by field-*name pattern* (`score`, `rationale`,
@@ -464,24 +486,30 @@ Walks every `status=ok` row of a batch manifest and asks for a decision.
    `open` on macOS, `xdg-open` elsewhere): by default only the themes
    Agent 5 selected **below its threshold** - the ones it wasn't sure
    about, where a human look is worth most. `--open-all` opens every
-   selected image; `--no-open` opens none; `v` at the prompt opens all of
-   the current product's images on demand.
-4. **Prompts** `y` approve / `n` reject (with an optional reason) / `v`
-   view all / `s` skip for now.
-5. **Writes the decision immediately** to the approvals CSV, then calls
-   `obs.score_trace_by_id(trace_id, "human_approval", 1|0, comment)`.
-6. **Resumes.** Re-running on the same manifest keeps earlier approved/
-   rejected decisions and asks only about unreviewed or skipped products.
-   The approvals file is opened in append mode, and a product that was
-   skipped and later decided has two rows - consumers treat the last row
-   per URL as the decision.
+   selected image (and every candidate when replacing); `--no-open` opens
+   none.
+4. **Prompts per theme** `y` approve / `n` choose another candidate / `s`
+   skip this theme / `a` approve all remaining themes of the product. On
+   `n`, every candidate Agent 4 generated for that theme is listed (and
+   opened unless `--no-open`) so the reviewer picks the frame to animate.
+5. **Writes the decision immediately** to the approvals CSV as
+   `url,theme,decision,note,image_path,...`, where `theme` is the
+   `source_setting` (not a list index - skipped themes make positions
+   drift). Then calls `obs.score_trace_by_id(trace_id, "human_approval",
+   1|0, comment)`, scoring 1 when at least one theme was approved/replaced.
+6. **Resumes per theme.** Re-running on the same manifest keeps earlier
+   decisions and asks only about undecided themes. The approvals file is
+   opened in append mode, and consumers treat the last row per
+   (URL, theme) as the decision. A product-level row (`theme=""`, the old
+   schema) still means "all themes"; old files are migrated in place.
 
-If the selection checkpoint can't be loaded, the script says so loudly
-rather than falling back to a bare prompt: reviewing without seeing
-anything is exactly what the gate exists to prevent.
+If the selection checkpoint can't be loaded, the script says so loudly and
+falls back to a single product-level question rather than pretending it
+showed you the images: reviewing without seeing anything is exactly what
+the gate exists to prevent.
 
-`--auto-approve-clean` skips the prompt for products with no flagged
-themes. It weakens the gate, so it is opt-in.
+`--auto-approve-clean` skips the prompt for themes Agent 5 did not flag.
+It weakens the gate, so it is opt-in.
 
 ### `scripts/generate_videos.py`
 
@@ -490,7 +518,7 @@ themes. It weakens the gate, so it is opt-in.
 | Positional URLs, or `--csv` | None - typing each URL is itself the human decision |
 | `--from-results <manifest> --rows 3,7` | None - hand-picking rows is the human decision |
 | `--from-results <manifest>` (no `--rows`) | **Refuses** unless `--approvals <file>` or `--force` is also given |
-| Any of the above plus `--approvals <file>` | Rows not marked `approved` are dropped and listed as skipped |
+| Any of the above plus `--approvals <file>` | A product with no approved theme is dropped; rejected themes are skipped and replaced images are used, while the rest of that product still runs |
 
 The gate targets exactly one path: "animate everything that worked", the
 one that could spend every GPU-hour in a batch on Agent 5's unaudited
@@ -527,6 +555,10 @@ judgment.
 - `review.py`, end to end in a stand-in project: flagged-only opening,
   `v`, `--open-all`, `--no-open`, a missing selection checkpoint, and
   resume with the last-row-wins approvals file.
+- Real end-to-end timings on the target machine: the latest sweater run's
+  batch through selection took 304.5s, its video pass took 923.7s for 2
+  videos, and checkpoint hits showed `cached=true` with a ~0 span duration.
+  The jeans product produced 3 videos in 1,662.0s.
 
 **Verified for the ComfyUI usage work (sandbox: Linux, Python 3.12,
 `langfuse==5.0.2`, `langgraph-checkpoint 4.3.1`; fake ComfyUI and fake

@@ -31,7 +31,7 @@ run. It has - see "Known gaps to revisit" below.
 Plus a bulk processing layer (built) for running many product URLs at
 once - see "Bulk processing" below. It's two commands, not one: a batch
 runner that takes every URL through Agent 5 (Image Selection) and stops,
-and a separate video command that spends Agent 6's ~33 minutes/product
+and a separate video command that spends Agent 6's ~15-28 minutes/product
 only against whichever subset you pick after reviewing what Agent 5
 selected.
 
@@ -81,7 +81,10 @@ scrape --> extract --> validate --+--> END (valid, or retries exhausted)
    ceiling - an earlier version let a single strategy (`networkidle`, which
    many real ecommerce pages never cleanly reach due to persistent
    analytics/chat-widget traffic) burn the entire scrape budget before
-   falling through to a faster one.
+   falling through to a faster one. If the rendered page is a bot
+   challenge, or has too little visible text to extract from, Shopify
+   stores fall back to their public `/products/<handle>.json` endpoint
+   (see `Product_research.md` Challenge 3).
 2. **extract** (`nodes.py` + `llm.py`) - qwen3.5:4b via Ollama. Does **not**
    use Ollama's native `format=` schema constraint - qwen3.5 has stacking
    bugs there (empty output, or the constraint silently ignored - see
@@ -254,9 +257,13 @@ image-to-video release - only 5B-I2V exists upstream). Two schema
 consequences followed directly from that: `VideoGenerationPrompt` no longer
 has a `duration_seconds` field, and `base_prompt` is now explicitly
 prompted to stay dense and verbose - CogVideoX was trained on long,
-detailed captions, not short ones - with a length check added to
-`validate_node` to catch a prompt likely to exceed the text encoder's
-~226-token ceiling before it silently truncates at generation time.
+detailed captions, not short ones. The text encoder hard-caps at 226 T5
+tokens and does not truncate for us: an overlong prompt is split into
+226-token chunks and then rejected (`got 452` = two padded chunks), which
+costs the whole video attempt. A character-length check turned out not to
+be a safe proxy (1200 characters is ~286 tokens), so Agent 6 now fits the
+combined prompt to the real token budget with ComfyUI's own T5 tokenizer
+before queueing; see `comfyui_video_max_prompt_tokens` below.
 
 **Correction, discovered while building Agent 6 (then numbered Agent 5):**
 the `duration_seconds` removal was originally justified as "this
@@ -432,8 +439,8 @@ similar defensive cleanup calls are safe elsewhere in this pipeline.
 
 **Checkpointing:** same as Agent 4 - a `checkpointer`-accepting `graph.py`
 for real mid-loop resume, given this agent's real measured cost (up to
-~4500s per attempt; ~1964s for an actual 2-video run) - see
-"Checkpointing" below.
+~4500s per attempt; 1,963.87s for the first cold 2-video run, and 918.7s
+for the latest 2-video run) - see "Checkpointing" below.
 
 **Usage tracking:** same as Agent 4 - each attempt is a traced job. It also
 records facts that live in the exported workflow JSON rather than in
@@ -471,6 +478,15 @@ Both are keyed by the product URL (slugified), not a run ID, so re-running
 the same command against the same URL always resumes rather than
 restarting. `--fresh` forces a clean run through both mechanisms;
 `--clear-checkpoints` wipes everything for a URL without running anything.
+
+This is the main reason a rerun is much faster than a cold run. In the
+latest sweater run, research was served from its checkpoint, and a second
+pass through the same stages printed `↺ checkpoint` for research,
+guardrails, creative, prompts, images, and selection - the finished images
+stage (207.2s for 5 images) was not recomputed. Only the video stage did
+new work (922.7s for 2 videos). The trace records those skipped stages
+with `cached=true` and a ~0 duration, while `elapsed_seconds` keeps their
+original compute time.
 
 ## Setup
 
@@ -624,7 +640,8 @@ default, re-running the same command without `--fresh` already skips
 whatever finished last time - these flags are for stopping *early*, not
 for avoiding recomputation, which happens automatically.
 
-Real end-to-end run (all six agents, no early-exit flag), against
+Real end-to-end runs. The first cold run (all six agents, no early-exit
+flag), against
 `bananaclub.co.in/products/lion_embroidered_black_patent_loafers`:
 
 ```
@@ -638,14 +655,53 @@ videos:   1963.87s
 total:    2529.68s  (~42 minutes)
 ```
 
+The latest run, against `bananaclub.co.in/products/black-turtle-neck-sweater`,
+was split the way the bulk workflow actually runs it (batch through
+selection, review, then video):
+
+```
+# batch: research -> selection (research was a checkpoint hit)
+guardrails:  13.1s
+creative:     9.7s
+prompts:     38.0s
+images:     207.2s   (5 images)
+selection:   35.1s
+batch total: 304.5s  (~5m 4s)
+
+# video pass, after review approved 2 of 3 themes
+videos:     922.7s   (2 videos: 465.1s + 453.6s; 0 retries)
+video total: 923.7s  (~15m 23s)
+─────────────────
+combined:  1228.2s  (~20m 28s)
+```
+
+The speedup is **checkpoint reuse, not a faster model**. Every completed
+stage prints `↺ checkpoint` and is not recomputed; a finished images stage
+is reused as-is. In the latest run, research was already checkpointed
+before the batch, and a second pass through selection skipped the
+completed images stage entirely. The video pass only paid for Agent 6.
+
+The video stage also completed both approved themes in one pass with
+**0 retries**: the combined scene + motion prompt is now fitted to
+CogVideoX's real 226-token T5 window before queueing (see
+`comfyui_video_max_prompt_tokens`), instead of failing an overlong prompt.
+The third theme was `skipped_not_approved` at the review gate, so it never
+spent GPU time.
+
+Not a like-for-like benchmark: the first run was a different product, fully
+cold, and paid for every stage from scratch. The useful comparison is the
+shape - video is still ~75% of the latest end-to-end time (922.7s of
+1,228.2s), and a 3-video product (the jeans) took 1,662.0s (~27m 42s) in
+the same session.
+
 Video Generation dominates the total by a wide margin - this is why it's
 one of the two stages on LangGraph's native checkpointer rather than the
 flat JSON mechanism (see "Checkpointing" above).
 
 ## Bulk processing
 
-Two commands, not one - because Video Generation alone is ~78% of a full
-run's wall clock (2529.68s of it, from the measured run above), and it's
+Two commands, not one - because Video Generation alone is ~75% of a full
+run's wall clock (922.7s of 1,228.2s in the latest sweater run), and it's
 the one output you'd most want a human to approve before an overnight
 batch spends GPU-hours on it.
 
@@ -662,9 +718,9 @@ python scripts/run_batch.py urls.csv --fresh
 
 ```bash
 # Agent 6 for a chosen subset - reuses whatever's already checkpointed
-# (a selection-complete URL costs ~33 min; a never-run URL runs the full
-# pipeline first, ~42 min). Asks for confirmation before starting, since a
-# mistake here costs hours, not seconds.
+# (~15 min for 2 approved videos, ~28 min for 3; a never-run URL adds
+# ~5-15 min through selection first). Asks for confirmation before
+# starting, since a mistake here costs hours, not seconds.
 python scripts/generate_videos.py https://example-store.com/products/some-widget
 python scripts/generate_videos.py --csv picked.csv
 python scripts/generate_videos.py --from-results outputs/batch_results_<ts>.csv --rows 3,7,12-15
@@ -673,8 +729,10 @@ python scripts/generate_videos.py --from-results outputs/batch_results_<ts>.csv 
 
 **Why the split, not a `--with-video` flag on one command:** a batch of 50
 is ~7.9 hours through Agent 5 alone; adding video unconditionally would
-make it ~35 hours, almost all of it GPU-serialized and therefore not
-meaningfully parallelizable across products on one GPU (see Image_
+make it ~21-31 hours depending on how many themes are approved (the latest
+2-video pass took ~15 min; a 3-video pass took ~28 min), almost all of it
+GPU-serialized and therefore not meaningfully parallelizable across
+products on one GPU (see Image_
 generation.md and Video_generation.md's ComfyUI-concurrency challenges for
 why running two products' GPU stages side by side is actively harmful, not
 just unhelpful). Stopping at Agent 5 turns the batch into a same-day
@@ -726,19 +784,27 @@ image (`--from-results <manifest>` with no `--rows`):
 
 ```bash
 python scripts/review.py outputs/batch_results_<ts>.csv
-# approve/reject each product, see its below-threshold theme flags
+# per theme: approve, replace with another candidate, or skip just that theme
 python scripts/generate_videos.py --from-results outputs/batch_results_<ts>.csv \
     --approvals outputs/approvals_<ts>.csv
 ```
 
-For each product, `review.py` loads Agent 5's checkpointed selection,
-prints every theme with the path of its chosen image, and **opens the
-below-threshold themes' images in your default viewer** - the ones Agent 5
-itself wasn't confident about, where a human look is worth the most. `v` at
-the prompt opens all of a product's selected images; `--open-all` opens
-everything automatically and `--no-open` opens nothing (e.g. over SSH).
-Re-running on the same manifest resumes: approved/rejected products keep
-their decision and only unreviewed or skipped ones are asked again.
+`review.py` loads Agent 5's checkpointed selection and asks about each theme
+separately: `y` approves its chosen image, `n` lists every other candidate
+Agent 4 generated for that theme so you can pick one yourself, `s` skips
+just that theme, and `a` approves the rest of the product. Rejecting one
+image therefore no longer costs the other themes their videos - the
+approvals CSV carries the approved set plus any manual image overrides, and
+Agent 6 honours both (`theme_allowlist` / `theme_overrides`).
+
+By default it **opens the below-threshold themes' images in your default
+viewer** - the ones Agent 5 itself wasn't confident about, where a human
+look is worth the most. `v` re-opens the current theme's pick; `--open-all`
+opens every selected image (and every candidate when replacing) and
+`--no-open` opens nothing (e.g. over SSH). Re-running on the same manifest
+resumes per theme: decided themes keep their decision and only undecided
+ones are asked again. Old product-level approvals files are migrated in
+place and still mean "all themes".
 
 Typing specific row numbers (`--rows`) or specific URLs (positional args,
 `--csv`) already required a person to choose each one, so those paths
@@ -938,7 +1004,9 @@ Worth understanding rather than just accepting the defaults:
 | `comfyui_generation_timeout_seconds` / `comfyui_image_timeout_base_seconds` / `comfyui_image_timeout_per_image_seconds` | 180.0 / 60.0 / 90.0 | Agent 4's wait timeout is `max(first, base + per_image x batch_size)`: 240s for 2 images, 330s for 3, 510s for 5. Starting values from three observations, deliberately generous - re-derive from recorded `gpu_ms`. A job that exceeds it is cancelled. |
 | `comfyui_video_num_frames` | 41 | Real runtime parameter, not fixed by the checkpoint - see `Video_generation.md` Challenge 3. Must be `4n+1` for CogVideoX's temporal VAE. |
 | `comfyui_video_generation_timeout_seconds` | 4500.0 | Set from real measured per-attempt cost, not a guess - see `Video_generation.md` Challenge 2. |
-| `max_video_gen_retries` | 0 | A cost decision, not a resilience default - a "free" retry costs another ~60 minutes on this hardware. See `Video_generation.md` Challenge 2. |
+| `comfyui_video_max_prompt_tokens` / `comfyui_video_max_prompt_chars_fallback` | 226 / 700 | CogVideoX's T5 encoder rejects prompts over 226 tokens (it chunks them into 226-token pieces, then raises). Agent 6 fits the combined scene + motion prompt before queueing. The character budget is only a fallback when ComfyUI's tokenizer cannot be found. |
+| `comfyui_video_t5_tokenizer_path` | auto-discovered | Path to ComfyUI's `comfy/text_encoders/t5_tokenizer` directory (or its `tokenizer.json`). Auto-discovery covers the common Windows install layouts; set this if your ComfyUI lives elsewhere. |
+| `max_video_gen_retries` | 0 | A cost decision, not a resilience default - a "free" retry costs another ~8 minutes on this hardware (453-465s per video on the latest run). See `Video_generation.md` Challenge 2. |
 | `image_selection_model` | `qwen3.5:4b` (Ollama, local) | Agent 5's vision judgment model. Originally a hosted Groq preview model - moved local after two real failures (rate limit, then strict-schema rejection). See `Image_selection.md` Challenges 5-7. |
 | `image_selection_score_threshold` | 55 | Below this, Agent 5 still picks a candidate (Agent 6 needs one regardless) but flags it `selected_below_threshold`. |
 | `image_selection_max_images_per_call` | 5 | No longer a hard API ceiling (that was Groq-specific) - kept as a soft cap for latency/focus even on local inference. |
@@ -995,7 +1063,7 @@ Worth understanding rather than just accepting the defaults:
 | `scripts/test_full_pipeline_live.py` | Chains all six agents for end-to-end testing, with per-stage early-exit flags and checkpointing |
 | `scripts/run_batch.py` | Bulk (or single-URL) entry point - Agents 1-5, always stops before Video Generation, writes the results manifest |
 | `scripts/generate_videos.py` | Video generation for a chosen subset of URLs - reuses whatever's already checkpointed, enforces the HITL approvals gate on `--from-results` without `--rows` |
-| `scripts/review.py` | Human-in-the-loop review: approve/reject each `status=ok` product from a batch manifest, writes an approvals CSV, scores the matching Langfuse trace |
+| `scripts/review.py` | Human-in-the-loop review: approve, replace, or skip each theme's selected image from a batch manifest, writes an approvals CSV, scores the matching Langfuse trace |
 | `observability/docker-compose.langfuse.yml` + `observability/langfuse.env` | Official self-hosted Langfuse v4 stack, plus first-boot project/API-key init values |
 | `tests/obs/` | Instrumentation tests: fake ComfyUI and `nvidia-smi`, stub overlay, differential / trace-content / unit / integration / allow-list tests |
 | `main.py` | CLI runner for Agent 1, standalone |
@@ -1011,12 +1079,14 @@ Worth understanding rather than just accepting the defaults:
 - **Review pagination** (Agent 1): the current review selector grabs
   whatever's server-rendered/loaded within the wait window. Sites with
   "load more" review pagination will only yield a partial set.
-- **Anti-bot pages** (Agent 1): mitigated for basic fingerprinting (see
-  `Product_research.md` Challenge 3) but not hardened enterprise anti-bot
-  systems (Akamai, PerimeterX, Cloudflare Bot Management, DataDome).
-  `scrape_node` will still "succeed" against a challenge page, just with
-  junk `visible_text` - worth a minimum-text-length sanity check before
-  extraction.
+- **Anti-bot pages** (Agent 1): Shopify challenge pages now fall back to
+  the public `/products/<handle>.json` endpoint when the rendered page is
+  a challenge or has under 200 characters of visible text (see
+  `Product_research.md` Challenge 3), so a challenge screen no longer
+  produces junk `visible_text` on Shopify. Other enterprise anti-bot
+  systems (Akamai, PerimeterX, Cloudflare Bot Management, DataDome) are
+  still not handled - those URLs can still fail or return a challenge
+  page.
 - **Cross-run market-context persistence** (Agent 2): `market_context` is
   cached in state for the duration of one `graph.ainvoke()` call, so
   retries within a single run only pay for one Tavily fetch - but two

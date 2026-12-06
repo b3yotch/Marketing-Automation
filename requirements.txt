@@ -28,6 +28,9 @@ langfuse>=5.0
 # Image handling
 pillow>=12.3
 
+# Prompt fitting (CogVideoX's T5 tokenizer cap)
+tokenizers>=0.23
+
 # Dev tooling
 pytest>=9.1
 pytest-asyncio>=1.4

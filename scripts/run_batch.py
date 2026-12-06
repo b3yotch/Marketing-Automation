@@ -3,8 +3,8 @@ Bulk (and single-URL) runner: Research -> Creative Strategy -> Prompt
 Generation -> Image Generation -> Image Selection. Stops there, always.
 
 Video generation is NOT part of this command by design, not by omission.
-On the target hardware Agent 6 is ~33 minutes per product against ~9.4
-minutes for everything upstream of it combined - 78% of a full run's wall
+On the target hardware Agent 6 is ~15-28 minutes per product against ~5-9
+minutes for everything upstream of it combined - ~75% of a full run's wall
 clock for the one output you'd most want a human to approve before paying
 for. So this command produces the reviewable artifact (selected images per
 theme, plus a manifest saying which selections were made below Agent 5's
@@ -25,7 +25,7 @@ Usage:
 --stop-after {research,creative,prompts,images,selection} stops earlier
 still; `selection` is the default and `videos` is deliberately not an
 accepted value here (use generate_videos.py, which exists precisely so
-that spending ~33 min/product is always an explicit act).
+that spending ~15-28 min/product is always an explicit act).
 
 Concurrency: none, deliberately. ~88% of a run through Agent 5 is
 GPU-serialized (ComfyUI for Agent 4, Ollama for Agents 1 and 5, one

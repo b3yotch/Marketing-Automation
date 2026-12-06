@@ -32,11 +32,17 @@ from pathlib import Path
 from app.core.config import settings
 from app.agents.image_generation.utils import slugify_url, new_run_id
 from app.agents.image_selection_agent.schema import ImageSelectionOutput, ThemeSelectionResult
+from app.agents.video_generation.prompt_budget import (
+    count_tokens,
+    fit_negative_prompt,
+    fit_video_prompt,
+)
 from app.agents.video_generation.video_comfyui_client import VideoComfyUIClient, ComfyUIError
 from app.agents.video_generation.schema import GeneratedVideo, ThemeVideoResult, VideoGenerationOutput
 from app.agents.video_generation.state import VideoGenerationState
 from observability import observability as obs
 
+_PROJECT_ROOT = Path(__file__).resolve().parents[3]
 _client = VideoComfyUIClient()
 
 
@@ -118,6 +124,49 @@ def _find_source_theme(state: VideoGenerationState, source_setting: str) -> Them
     return None  # that theme was skipped entirely upstream of Agent 5 (Agent 4 retries exhausted there)
 
 
+def _is_theme_approved(allowlist: list[str] | None, source_setting: str) -> bool:
+    """True when the reviewer's allowlist admits this theme.
+
+    None means "no per-theme review happened" (a URL passed directly, or a
+    legacy product-level approvals file), so every theme is allowed. A list
+    means review.py wrote a decision for each theme it showed, and only the
+    approved/replaced ones belong in this run.
+    """
+    return allowlist is None or source_setting in allowlist
+
+
+def _resolve_source_image(
+    state: VideoGenerationState,
+    source_setting: str,
+    overrides: dict[str, str] | None = None,
+) -> tuple[str | None, str | None]:
+    """
+    The image Agent 6 should animate for this theme: the reviewer's manual
+    replacement if there is one, otherwise Agent 5's pick.
+
+    Returns (path, error). The override is checked for existence here
+    because upload_image would otherwise fail as a generic OSError and get
+    reported as "Failed saving video locally", which points at the wrong
+    stage entirely. Review paths are stored the same way the rest of the
+    pipeline stores them (relative to the project root), so both forms are
+    accepted.
+    """
+    override = (overrides or {}).get(source_setting)
+    if override:
+        raw = Path(override)
+        candidates = [raw] if raw.is_absolute() else [_PROJECT_ROOT / raw, raw]
+        for candidate in candidates:
+            if candidate.exists():
+                return str(candidate), None
+        return None, (
+            "The image approved in review no longer exists on disk: "
+            f"{override} (re-run the review step, or generate it again)"
+        )
+
+    source_theme = _find_source_theme(state, source_setting)
+    return (source_theme.selected_local_path if source_theme else None), None
+
+
 def start_node(state: VideoGenerationState) -> dict:
     """
     Runs once: loads the video workflow template (fails loudly here if
@@ -156,19 +205,43 @@ def _save_video_locally(
     return str(local_path), file_info["filename"]
 
 
-def generate_node(state: VideoGenerationState) -> dict:
+def generate_node(state: VideoGenerationState, config=None) -> dict:
     theme = _current_theme(state)
     theme_index = state.get("current_theme_index", 0)
 
-    source_theme = _find_source_theme(state, theme.source_setting)
+    # Review decisions travel through the graph config, not the checkpointed
+    # state: a resumed thread invokes with ainvoke(None), which would ignore
+    # any fresh input, while config is re-read on every run - so a review
+    # decision takes effect even when the theme loop resumes mid-product.
+    configurable = (config or {}).get("configurable", {})
+    allowlist = configurable.get("theme_allowlist")
+    overrides = configurable.get("theme_overrides") or {}
+
+    if not _is_theme_approved(allowlist, theme.source_setting):
+        # A human rejected this theme's image in review.py while approving
+        # others for the same product. Not a generation failure: skip it
+        # without touching retries, exactly like the no-source case below.
+        result = ThemeVideoResult(
+            source_setting=theme.source_setting,
+            video=None,
+            generation_time_seconds=0.0,
+            retries_used=0,
+            status="skipped_not_approved",
+        )
+        return {"error": None, "_pending_result": result}
+
+    source_image_path, source_error = _resolve_source_image(
+        state, theme.source_setting, overrides
+    )
+    if source_error:
+        return {"error": source_error, "current_seed": None}
+
     # Covers both causes described in the module docstring: source_theme
     # itself is None (Agent 4 skipped this theme, so it never reached
     # Agent 5), or Agent 5 processed the theme but selected_local_path is
     # "" because nothing passed its deterministic filter. Both are falsy,
     # so one check handles both without needing to distinguish them here -
     # neither is retry-worthy from this agent's side either way.
-    source_image_path = source_theme.selected_local_path if source_theme else None
-
     if not source_image_path:
         # No retry-worthy failure here - there's nothing generation could
         # succeed at. Skip immediately, don't touch retries.
@@ -186,7 +259,20 @@ def generate_node(state: VideoGenerationState) -> dict:
     # schema deliberately keeps base_prompt (scene) and motion_description
     # (camera/subject motion) as separate fields for clarity/editability,
     # but they're combined here since there's only one text input to feed.
-    combined_prompt = f"{theme.video_prompt.base_prompt} {theme.video_prompt.motion_description}"
+    # The T5 encoder hard-caps at 226 tokens and raises instead of
+    # truncating, so fit the combined prompt before it burns a GPU attempt.
+    combined_prompt, prompt_clipped = fit_video_prompt(
+        theme.video_prompt.base_prompt,
+        theme.video_prompt.motion_description,
+    )
+    negative_prompt = fit_negative_prompt(theme.video_prompt.negative_prompt)
+    if prompt_clipped:
+        tokens = count_tokens(combined_prompt)
+        print(
+            f"[video] prompt fitted to "
+            f"{tokens if tokens is not None else '?'} tokens "
+            f"(limit {settings.comfyui_video_max_prompt_tokens}, theme {theme_index})"
+        )
 
     facts = _workflow_facts(state.get("video_workflow_template"))
     frames = settings.comfyui_video_num_frames
@@ -198,7 +284,7 @@ def generate_node(state: VideoGenerationState) -> dict:
         model=facts.get("model") or "cogvideox-2b-img2vid",
         input={
             "prompt": combined_prompt,
-            "negative_prompt": theme.video_prompt.negative_prompt,
+            "negative_prompt": negative_prompt,
             "source_image": source_image_path,
         },
         model_parameters={
@@ -255,7 +341,7 @@ def generate_node(state: VideoGenerationState) -> dict:
                 state["video_workflow_template"],
                 image_filename=uploaded_filename,
                 positive_prompt=combined_prompt,
-                negative_prompt=theme.video_prompt.negative_prompt,
+                negative_prompt=negative_prompt,
                 seed=seed,
                 filename_prefix=f"agent6_{theme_index}",
             )
