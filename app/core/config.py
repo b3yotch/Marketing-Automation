@@ -88,6 +88,17 @@ class Settings(BaseSettings):
     # ever shifts, it'll just silently patch the wrong node.
     # ---------------------------------------------------------------
     comfyui_video_workflow_json: str = "workflows/cogvideox-2b-img2vid-workflow-API.json"
+    # CogVideoX's text encoder (T5-XXL) hard-caps at 226 tokens, and the
+    # ComfyUI wrapper does not truncate for us - an overlong prompt is
+    # chunked and then rejected ("got 452" = two padded 226-token chunks).
+    # Agent 6 fits every prompt to this budget before queueing. The tokenizer
+    # path is auto-discovered from the common ComfyUI install layouts; point
+    # COMFYUI_VIDEO_T5_TOKENIZER_PATH at your comfy/text_encoders/t5_tokenizer
+    # directory if yours lives elsewhere. Without the tokenizer the fit falls
+    # back to a deliberately conservative character budget.
+    comfyui_video_max_prompt_tokens: int = 226
+    comfyui_video_t5_tokenizer_path: str = ""
+    comfyui_video_max_prompt_chars_fallback: int = 700
     comfyui_video_image_load_node_id: str = "36"
     comfyui_video_positive_prompt_node_id: str = "30"
     comfyui_video_negative_prompt_node_id: str = "31"

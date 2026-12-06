@@ -32,6 +32,11 @@ from pathlib import Path
 from app.core.config import settings
 from app.agents.image_generation.utils import slugify_url, new_run_id
 from app.agents.image_selection_agent.schema import ImageSelectionOutput, ThemeSelectionResult
+from app.agents.video_generation.prompt_budget import (
+    count_tokens,
+    fit_negative_prompt,
+    fit_video_prompt,
+)
 from app.agents.video_generation.video_comfyui_client import VideoComfyUIClient, ComfyUIError
 from app.agents.video_generation.schema import GeneratedVideo, ThemeVideoResult, VideoGenerationOutput
 from app.agents.video_generation.state import VideoGenerationState
@@ -254,7 +259,20 @@ def generate_node(state: VideoGenerationState, config=None) -> dict:
     # schema deliberately keeps base_prompt (scene) and motion_description
     # (camera/subject motion) as separate fields for clarity/editability,
     # but they're combined here since there's only one text input to feed.
-    combined_prompt = f"{theme.video_prompt.base_prompt} {theme.video_prompt.motion_description}"
+    # The T5 encoder hard-caps at 226 tokens and raises instead of
+    # truncating, so fit the combined prompt before it burns a GPU attempt.
+    combined_prompt, prompt_clipped = fit_video_prompt(
+        theme.video_prompt.base_prompt,
+        theme.video_prompt.motion_description,
+    )
+    negative_prompt = fit_negative_prompt(theme.video_prompt.negative_prompt)
+    if prompt_clipped:
+        tokens = count_tokens(combined_prompt)
+        print(
+            f"[video] prompt fitted to "
+            f"{tokens if tokens is not None else '?'} tokens "
+            f"(limit {settings.comfyui_video_max_prompt_tokens}, theme {theme_index})"
+        )
 
     facts = _workflow_facts(state.get("video_workflow_template"))
     frames = settings.comfyui_video_num_frames
@@ -266,7 +284,7 @@ def generate_node(state: VideoGenerationState, config=None) -> dict:
         model=facts.get("model") or "cogvideox-2b-img2vid",
         input={
             "prompt": combined_prompt,
-            "negative_prompt": theme.video_prompt.negative_prompt,
+            "negative_prompt": negative_prompt,
             "source_image": source_image_path,
         },
         model_parameters={
@@ -323,7 +341,7 @@ def generate_node(state: VideoGenerationState, config=None) -> dict:
                 state["video_workflow_template"],
                 image_filename=uploaded_filename,
                 positive_prompt=combined_prompt,
-                negative_prompt=theme.video_prompt.negative_prompt,
+                negative_prompt=negative_prompt,
                 seed=seed,
                 filename_prefix=f"agent6_{theme_index}",
             )

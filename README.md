@@ -254,9 +254,13 @@ image-to-video release - only 5B-I2V exists upstream). Two schema
 consequences followed directly from that: `VideoGenerationPrompt` no longer
 has a `duration_seconds` field, and `base_prompt` is now explicitly
 prompted to stay dense and verbose - CogVideoX was trained on long,
-detailed captions, not short ones - with a length check added to
-`validate_node` to catch a prompt likely to exceed the text encoder's
-~226-token ceiling before it silently truncates at generation time.
+detailed captions, not short ones. The text encoder hard-caps at 226 T5
+tokens and does not truncate for us: an overlong prompt is split into
+226-token chunks and then rejected (`got 452` = two padded chunks), which
+costs the whole video attempt. A character-length check turned out not to
+be a safe proxy (1200 characters is ~286 tokens), so Agent 6 now fits the
+combined prompt to the real token budget with ComfyUI's own T5 tokenizer
+before queueing; see `comfyui_video_max_prompt_tokens` below.
 
 **Correction, discovered while building Agent 6 (then numbered Agent 5):**
 the `duration_seconds` removal was originally justified as "this
@@ -946,6 +950,8 @@ Worth understanding rather than just accepting the defaults:
 | `comfyui_generation_timeout_seconds` / `comfyui_image_timeout_base_seconds` / `comfyui_image_timeout_per_image_seconds` | 180.0 / 60.0 / 90.0 | Agent 4's wait timeout is `max(first, base + per_image x batch_size)`: 240s for 2 images, 330s for 3, 510s for 5. Starting values from three observations, deliberately generous - re-derive from recorded `gpu_ms`. A job that exceeds it is cancelled. |
 | `comfyui_video_num_frames` | 41 | Real runtime parameter, not fixed by the checkpoint - see `Video_generation.md` Challenge 3. Must be `4n+1` for CogVideoX's temporal VAE. |
 | `comfyui_video_generation_timeout_seconds` | 4500.0 | Set from real measured per-attempt cost, not a guess - see `Video_generation.md` Challenge 2. |
+| `comfyui_video_max_prompt_tokens` / `comfyui_video_max_prompt_chars_fallback` | 226 / 700 | CogVideoX's T5 encoder rejects prompts over 226 tokens (it chunks them into 226-token pieces, then raises). Agent 6 fits the combined scene + motion prompt before queueing. The character budget is only a fallback when ComfyUI's tokenizer cannot be found. |
+| `comfyui_video_t5_tokenizer_path` | auto-discovered | Path to ComfyUI's `comfy/text_encoders/t5_tokenizer` directory (or its `tokenizer.json`). Auto-discovery covers the common Windows install layouts; set this if your ComfyUI lives elsewhere. |
 | `max_video_gen_retries` | 0 | A cost decision, not a resilience default - a "free" retry costs another ~60 minutes on this hardware. See `Video_generation.md` Challenge 2. |
 | `image_selection_model` | `qwen3.5:4b` (Ollama, local) | Agent 5's vision judgment model. Originally a hosted Groq preview model - moved local after two real failures (rate limit, then strict-schema rejection). See `Image_selection.md` Challenges 5-7. |
 | `image_selection_score_threshold` | 55 | Below this, Agent 5 still picks a candidate (Agent 6 needs one regardless) but flags it `selected_below_threshold`. |
