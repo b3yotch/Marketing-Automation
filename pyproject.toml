@@ -13,6 +13,8 @@ dependencies = [
     # LLM clients
     "groq>=1.5",
     "ollama>=0.6",
+    # Direct HTTP client for GPU eviction (/api/ps, /api/generate, /free)
+    "httpx>=0.27",
     # Web scraping
     "playwright>=1.61",
     "beautifulsoup4>=4.15",

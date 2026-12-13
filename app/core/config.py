@@ -44,6 +44,30 @@ class Settings(BaseSettings):
     min_review_text_chars: int = 200
     review_wait_timeout_ms: int = 4000
 
+    # GPU / VRAM management (app/core/gpu_manager.py). One card is shared by Ollama
+    # (Agents 1, guardrails, 5) and ComfyUI (Agents 4, 6); on a 6GB card each one's
+    # resident weights push the other into shared system RAM, so the pipeline evicts
+    # the previous provider when the provider changes. gpu_profile says what the
+    # machine can hold: "laptop_6gb" evicts on every provider change, "co_resident"
+    # (a card big enough for both) keeps both loaded and only serialises the GPU.
+    # gpu_manage_vram=False turns the whole layer off (no lock, no eviction).
+    gpu_manage_vram: bool = True
+    gpu_profile: str = "laptop_6gb"
+    gpu_evict_timeout_seconds: float = 15.0
+    # Pause after an eviction before measuring/loading: both runtimes release VRAM
+    # asynchronously. Only paid when something was actually evicted.
+    gpu_evict_settle_seconds: float = 2.0
+    # Provider-affinity scheduling: while Ollama is the active provider, waiting
+    # Ollama stages are served before switching the card to ComfyUI (and vice
+    # versa), so one model load serves a whole batch of stages. This cap stops a
+    # continuous stream of fast Ollama stages from starving a waiting ComfyUI job.
+    gpu_max_affinity_streak: int = 5
+
+    # How many products may be in flight at once. Each in-flight product may hold
+    # a Playwright browser and an HTTP request, but only one may hold the GPU at a
+    # time (gpu_manager enforces that). 1 restores strictly sequential behavior.
+    max_concurrent_products: int = 3
+
     # Agent
     max_extraction_retries: int = 2
     max_creative_retries: int = 2

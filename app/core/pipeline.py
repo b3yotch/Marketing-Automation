@@ -66,8 +66,9 @@ import aiosqlite
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
-from app.agents.research_agent.graph import research_graph
+from app.agents.research_agent.graph import research_extraction_graph
 from app.agents.research_agent.guardrails import GuardrailResult, check_guardrails
+from app.agents.research_agent.nodes import scrape_node
 from app.agents.research_agent.schema import ProductResearch
 from app.agents.creative_strategy_agent.graph import creative_strategy_graph
 from app.agents.creative_strategy_agent.schema import CreativeDirection
@@ -79,7 +80,8 @@ from app.agents.image_selection_agent.schema import ImageSelectionOutput
 from app.agents.video_generation.graph import build_graph as build_video_generation_graph
 from app.agents.image_generation.utils import slugify_url
 from app.core.checkpoint import clear_checkpoints, load_stage, save_stage
-from app.core.langgraph_checkpoint import run_checkpointed
+from app.core.gpu_manager import get_gpu_manager
+from app.core.langgraph_checkpoint import is_complete, run_checkpointed
 from observability import observability as obs
 
 LANGGRAPH_CHECKPOINT_DB = "outputs/checkpoints/langgraph_checkpoints.db"
@@ -122,6 +124,16 @@ async def open_checkpointer(db_path: str) -> Any:
     """
     Path(db_path).parent.mkdir(parents=True, exist_ok=True)
     async with aiosqlite.connect(db_path) as conn:
+        # Several products may be writing/reading this one file concurrently.
+        # WAL lets readers proceed while a writer holds the write lock, and the
+        # busy timeout turns the remaining short write/write collision into a
+        # wait instead of an immediate "database is locked" error. aiosqlite
+        # serialises operations on this connection, so concurrent tasks sharing
+        # the saver queue behind each other rather than racing the socket.
+        await conn.execute("PRAGMA journal_mode=WAL")
+        await conn.execute("PRAGMA synchronous=NORMAL")
+        await conn.execute("PRAGMA busy_timeout=5000")
+        await conn.commit()
         yield AsyncSqliteSaver(conn, serde=build_checkpoint_serde())
 
 # Ordered so `stop_after` can be compared positionally rather than with a
@@ -280,6 +292,7 @@ async def run_product(
     # assignment itself can't be the thing that fails.
     trace = obs.start_trace(url, run_label, session_id=session_id, product=slugify_url(url))
     result.trace_id = obs.trace_id(trace)
+    gpu = get_gpu_manager()  # one lease per GPU stage; checkpoint hits never take one
 
     def log(msg: str) -> None:
         print(f"{prefix}{msg}", flush=True)
@@ -311,25 +324,64 @@ async def run_product(
                 log("  research   ↺ checkpoint")
                 obs.log_stage(trace, "research", ok=True, elapsed_seconds=0.0, cached=True)
             else:
-                obs.begin_stage(trace, "research")
-                t = time.perf_counter()
+                # -- Stage 1a: scrape (Playwright, CPU/network; NO GPU lease) --
+                # Deliberately outside the GPU slot so several products can
+                # scrape concurrently while one of them uses the card.
+                obs.begin_stage(trace, "research_scrape")
+                t_scrape = time.perf_counter()
                 try:
-                    r = await research_graph.ainvoke({"url": url, "retries": 0})
+                    scraped_state = await scrape_node({"url": url, "retries": 0})
                 except Exception as exc:
+                    scrape_elapsed = time.perf_counter() - t_scrape
+                    result.elapsed["research"] = scrape_elapsed
+                    obs.log_stage(
+                        trace, "research_scrape", ok=False,
+                        elapsed_seconds=scrape_elapsed, error=str(exc),
+                    )
                     return _fail(result, "research", exc, t_start, trace)
-                result.elapsed["research"] = time.perf_counter() - t
-
-                if r.get("error") or not r.get("research"):
-                    return _fail(result, "research", r.get("error"), t_start, trace)
-
-                research = r["research"]
-                save_stage(
-                    url, "research", research,
-                    elapsed_seconds=result.elapsed["research"],
-                    retries=r.get("retries", 0),
+                scrape_elapsed = time.perf_counter() - t_scrape
+                if scraped_state.get("error"):
+                    result.elapsed["research"] = scrape_elapsed
+                    obs.log_stage(
+                        trace, "research_scrape", ok=False,
+                        elapsed_seconds=scrape_elapsed, error=scraped_state["error"],
+                    )
+                    return _fail(result, "research", scraped_state["error"], t_start, trace)
+                obs.log_stage(
+                    trace, "research_scrape", ok=True, elapsed_seconds=scrape_elapsed
                 )
-                log(f"  research   ✓ {result.elapsed['research']:.1f}s")
-                obs.log_stage(trace, "research", ok=True, elapsed_seconds=result.elapsed["research"])
+                log(f"  scrape     ✓ {scrape_elapsed:.1f}s")
+
+                # -- Stage 1b: extraction (Ollama; one lease for the whole
+                # validate -> bump_retry -> extract loop, so a retry never
+                # races another product for the model) --
+                async with gpu.lease("ollama", stage="research") as lease:
+                    obs.begin_stage(trace, "research")
+                    obs.set_stage_meta(trace, "research", **lease.meta())
+                    t = time.perf_counter()
+                    try:
+                        r = await research_extraction_graph.ainvoke(
+                            {"url": url, "retries": 0, "scraped": scraped_state["scraped"]}
+                        )
+                    except Exception as exc:
+                        result.elapsed["research"] = scrape_elapsed + (time.perf_counter() - t)
+                        return _fail(result, "research", exc, t_start, trace)
+                    extract_elapsed = time.perf_counter() - t
+                    result.elapsed["research"] = scrape_elapsed + extract_elapsed
+
+                    if r.get("error") or not r.get("research"):
+                        return _fail(result, "research", r.get("error"), t_start, trace)
+
+                    research = r["research"]
+                    save_stage(
+                        url, "research", research,
+                        elapsed_seconds=result.elapsed["research"],
+                        retries=r.get("retries", 0),
+                    )
+                    log(f"  research   ✓ {result.elapsed['research']:.1f}s")
+                    obs.log_stage(
+                        trace, "research", ok=True, elapsed_seconds=result.elapsed["research"]
+                    )
 
             result.research = research
             result.stage_reached = "research"
@@ -353,45 +405,47 @@ async def run_product(
                     cached=True, error=guard.reason,
                 )
             else:
-                obs.begin_stage(trace, "guardrails")
-                t = time.perf_counter()
-                try:
-                    guard = await check_guardrails(research)
-                except Exception as exc:
-                    # check_guardrails only catches its own LlamaGuardError;
-                    # an Ollama outage (ConnectionError/ResponseError) would
-                    # otherwise escape to the outer handler and be reported
-                    # as an "unexpected" pipeline failure. Fail closed here
-                    # instead, and don't checkpoint it - see below.
-                    guard = GuardrailResult(
-                        source_url=url,
-                        passed=False,
-                        blocked_by="guard_error",
-                        reason=f"Guardrail check could not run, failing closed: {exc}",
-                    )
-                result.elapsed["guardrails"] = time.perf_counter() - t
+                async with gpu.lease("ollama", stage="guardrails") as lease:
+                    obs.begin_stage(trace, "guardrails")
+                    obs.set_stage_meta(trace, "guardrails", **lease.meta())
+                    t = time.perf_counter()
+                    try:
+                        guard = await check_guardrails(research)
+                    except Exception as exc:
+                        # check_guardrails only catches its own LlamaGuardError;
+                        # an Ollama outage (ConnectionError/ResponseError) would
+                        # otherwise escape to the outer handler and be reported
+                        # as an "unexpected" pipeline failure. Fail closed here
+                        # instead, and don't checkpoint it - see below.
+                        guard = GuardrailResult(
+                            source_url=url,
+                            passed=False,
+                            blocked_by="guard_error",
+                            reason=f"Guardrail check could not run, failing closed: {exc}",
+                        )
+                    result.elapsed["guardrails"] = time.perf_counter() - t
 
-                if guard.blocked_by != "guard_error":
-                    # A real verdict (pass, invalid page, or unsafe) is a
-                    # property of this product and safe to resume against.
-                    # An infrastructure error is not - caching it would keep
-                    # blocking the product on every later run until --fresh.
-                    save_stage(
-                        url, "guardrails", guard,
+                    if guard.blocked_by != "guard_error":
+                        # A real verdict (pass, invalid page, or unsafe) is a
+                        # property of this product and safe to resume against.
+                        # An infrastructure error is not - caching it would keep
+                        # blocking the product on every later run until --fresh.
+                        save_stage(
+                            url, "guardrails", guard,
+                            elapsed_seconds=result.elapsed["guardrails"],
+                        )
+
+                    log(
+                        "  guardrails ✓"
+                        if guard.passed
+                        else f"  guardrails ✗ {guard.blocked_by}: {guard.reason}"
+                    )
+                    obs.log_stage(
+                        trace, "guardrails", ok=guard.passed,
                         elapsed_seconds=result.elapsed["guardrails"],
+                        error=guard.reason,
+                        extra={"blocked_by": guard.blocked_by},
                     )
-
-                log(
-                    "  guardrails ✓"
-                    if guard.passed
-                    else f"  guardrails ✗ {guard.blocked_by}: {guard.reason}"
-                )
-                obs.log_stage(
-                    trace, "guardrails", ok=guard.passed,
-                    elapsed_seconds=result.elapsed["guardrails"],
-                    error=guard.reason,
-                    extra={"blocked_by": guard.blocked_by},
-                )
 
             result.guardrail_blocked_by = guard.blocked_by
             result.guardrail_reason = guard.reason
@@ -489,34 +543,39 @@ async def run_product(
             image_graph = build_image_generation_graph(checkpointer=lg_checkpointer)
             image_config = {"configurable": {"thread_id": f"images:{slugify_url(url)}"}}
 
-            obs.begin_stage(trace, "images")
-            t = time.perf_counter()
-            try:
-                img = await run_checkpointed(
-                    image_graph, image_config, {"prompts": prompts, "retries": 0}, "images"
+            # A finished LangGraph thread is a pure checkpoint hit: run_checkpointed()
+            # will not touch ComfyUI, so it must not take the GPU slot either.
+            skip_gpu = await is_complete(image_graph, image_config, "images")
+            async with gpu.lease("comfyui", stage="images", skip=skip_gpu) as lease:
+                obs.begin_stage(trace, "images")
+                obs.set_stage_meta(trace, "images", **lease.meta())
+                t = time.perf_counter()
+                try:
+                    img = await run_checkpointed(
+                        image_graph, image_config, {"prompts": prompts, "retries": 0}, "images"
+                    )
+                except Exception as exc:
+                    return _fail(result, "images", exc, t_start, trace)
+                result.elapsed["images"] = time.perf_counter() - t
+
+                if img.get("error") and not img.get("images"):
+                    return _fail(result, "images", img.get("error"), t_start, trace)
+                if not img.get("images"):
+                    return _fail(result, "images", None, t_start, trace)
+
+                images = img["images"]
+                result.images = images
+                result.stage_reached = "images"
+                result.themes_completed = len(images.theme_results)
+                result.total_images = sum(len(th.images) for th in images.theme_results)
+                log(
+                    f"  images     ✓ {result.elapsed['images']:.1f}s "
+                    f"({result.total_images} images, themes {result.themes_fraction})"
                 )
-            except Exception as exc:
-                return _fail(result, "images", exc, t_start, trace)
-            result.elapsed["images"] = time.perf_counter() - t
-
-            if img.get("error") and not img.get("images"):
-                return _fail(result, "images", img.get("error"), t_start, trace)
-            if not img.get("images"):
-                return _fail(result, "images", None, t_start, trace)
-
-            images = img["images"]
-            result.images = images
-            result.stage_reached = "images"
-            result.themes_completed = len(images.theme_results)
-            result.total_images = sum(len(th.images) for th in images.theme_results)
-            log(
-                f"  images     ✓ {result.elapsed['images']:.1f}s "
-                f"({result.total_images} images, themes {result.themes_fraction})"
-            )
-            obs.log_stage(
-                trace, "images", ok=True, elapsed_seconds=result.elapsed["images"],
-                extra={"total_images": result.total_images, "themes": result.themes_fraction},
-            )
+                obs.log_stage(
+                    trace, "images", ok=True, elapsed_seconds=result.elapsed["images"],
+                    extra={"total_images": result.total_images, "themes": result.themes_fraction},
+                )
             dump(images)
             if not _should_run("selection", stop_after):
                 return _finish(result, t_start, trace)
@@ -529,21 +588,25 @@ async def run_product(
                 log("  selection  ↺ checkpoint")
                 obs.log_stage(trace, "selection", ok=True, elapsed_seconds=0.0, cached=True)
             else:
-                obs.begin_stage(trace, "selection")
-                t = time.perf_counter()
-                try:
-                    s = await image_selection_graph.ainvoke({"images": images, "retries": 0})
-                except Exception as exc:
-                    return _fail(result, "selection", exc, t_start, trace)
-                result.elapsed["selection"] = time.perf_counter() - t
+                async with gpu.lease("ollama", stage="selection") as lease:
+                    obs.begin_stage(trace, "selection")
+                    obs.set_stage_meta(trace, "selection", **lease.meta())
+                    t = time.perf_counter()
+                    try:
+                        s = await image_selection_graph.ainvoke({"images": images, "retries": 0})
+                    except Exception as exc:
+                        return _fail(result, "selection", exc, t_start, trace)
+                    result.elapsed["selection"] = time.perf_counter() - t
 
-                if s.get("error") or not s.get("selection"):
-                    return _fail(result, "selection", s.get("error"), t_start, trace)
+                    if s.get("error") or not s.get("selection"):
+                        return _fail(result, "selection", s.get("error"), t_start, trace)
 
-                selection = s["selection"]
-                save_stage(url, "selection", selection, elapsed_seconds=result.elapsed["selection"])
-                log(f"  selection  ✓ {result.elapsed['selection']:.1f}s")
-                obs.log_stage(trace, "selection", ok=True, elapsed_seconds=result.elapsed["selection"])
+                    selection = s["selection"]
+                    save_stage(url, "selection", selection, elapsed_seconds=result.elapsed["selection"])
+                    log(f"  selection  ✓ {result.elapsed['selection']:.1f}s")
+                    obs.log_stage(
+                        trace, "selection", ok=True, elapsed_seconds=result.elapsed["selection"]
+                    )
 
             result.selection = selection
             result.stage_reached = "selection"
@@ -573,42 +636,45 @@ async def run_product(
                 }
             }
 
-            obs.begin_stage(trace, "videos")
-            t = time.perf_counter()
-            try:
-                v = await run_checkpointed(
-                    video_graph,
-                    video_config,
-                    {
-                        "prompts": prompts,
-                        "selection": selection,
-                        "retries": 0,
-                    },
-                    "videos",
+            skip_gpu = await is_complete(video_graph, video_config, "videos")
+            async with gpu.lease("comfyui", stage="videos", skip=skip_gpu) as lease:
+                obs.begin_stage(trace, "videos")
+                obs.set_stage_meta(trace, "videos", **lease.meta())
+                t = time.perf_counter()
+                try:
+                    v = await run_checkpointed(
+                        video_graph,
+                        video_config,
+                        {
+                            "prompts": prompts,
+                            "selection": selection,
+                            "retries": 0,
+                        },
+                        "videos",
+                    )
+                except Exception as exc:
+                    return _fail(result, "videos", exc, t_start, trace)
+                result.elapsed["videos"] = time.perf_counter() - t
+
+                if v.get("error") and not v.get("videos"):
+                    return _fail(result, "videos", v.get("error"), t_start, trace)
+                if not v.get("videos"):
+                    return _fail(result, "videos", None, t_start, trace)
+
+                videos = v["videos"]
+                result.videos = videos
+                result.stage_reached = "videos"
+                result.videos_generated = len(
+                    [th for th in videos.theme_results if th.status == "success"]
                 )
-            except Exception as exc:
-                return _fail(result, "videos", exc, t_start, trace)
-            result.elapsed["videos"] = time.perf_counter() - t
-
-            if v.get("error") and not v.get("videos"):
-                return _fail(result, "videos", v.get("error"), t_start, trace)
-            if not v.get("videos"):
-                return _fail(result, "videos", None, t_start, trace)
-
-            videos = v["videos"]
-            result.videos = videos
-            result.stage_reached = "videos"
-            result.videos_generated = len(
-                [th for th in videos.theme_results if th.status == "success"]
-            )
-            log(
-                f"  videos     ✓ {result.elapsed['videos']:.1f}s "
-                f"({result.videos_generated} video(s))"
-            )
-            obs.log_stage(
-                trace, "videos", ok=True, elapsed_seconds=result.elapsed["videos"],
-                extra={"videos_generated": result.videos_generated},
-            )
+                log(
+                    f"  videos     ✓ {result.elapsed['videos']:.1f}s "
+                    f"({result.videos_generated} video(s))"
+                )
+                obs.log_stage(
+                    trace, "videos", ok=True, elapsed_seconds=result.elapsed["videos"],
+                    extra={"videos_generated": result.videos_generated},
+                )
             dump(videos)
             return _finish(result, t_start, trace)
 

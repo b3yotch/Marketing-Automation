@@ -74,6 +74,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from observability import observability as obs  # noqa: E402
 from app.agents.image_generation.utils import slugify_url  # noqa: E402
+from app.core.gpu_manager import get_gpu_manager  # noqa: E402
 from app.core.manifest import (  # noqa: E402
     ManifestWriter,
     default_manifest_path,
@@ -407,7 +408,7 @@ async def main() -> None:
                     )
 
                     results.append(result)
-                    manifest.write(result)
+                    await manifest.write(result)
 
                     if result.ok:
                         print(
@@ -436,6 +437,8 @@ async def main() -> None:
         # it's currently running (Video_generation.md Challenge 4); give
         # the GPU a minute before starting anything else.
         print("\n\nInterrupted. Finished videos are checkpointed.", flush=True)
+    finally:
+        await get_gpu_manager().flush_if_idle()
 
     _print_summary(results, len(urls), time.perf_counter() - start, out_path)
 

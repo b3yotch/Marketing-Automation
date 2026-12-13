@@ -522,6 +522,13 @@ LANGFUSE_BASE_URL=http://localhost:3000
 # OBS_JOB_SAMPLE_INTERVAL_SECONDS=2    # per-ComfyUI-job GPU sampling
 # OBS_MAX_TEXT_CHARS=15000             # truncation for prompts/outputs stored on traces
 
+# Concurrency & GPU management (all optional)
+# MAX_CONCURRENT_PRODUCTS=3            # --concurrency; 1 = strictly sequential
+# GPU_MANAGE_VRAM=true                 # serialise GPU stages + evict between providers
+# GPU_PROFILE=laptop_6gb               # or "co_resident" on a card big enough for both
+# GPU_EVICT_SETTLE_SECONDS=2.0         # pause after an eviction before loading
+# GPU_MAX_AFFINITY_STREAK=5            # starvation guard for the other provider
+
 # Agents 4 & 6 - ComfyUI (local)
 COMFYUI_SERVER=http://127.0.0.1:8188
 ```
@@ -714,6 +721,8 @@ python scripts/run_batch.py https://example-store.com/products/some-widget
 python scripts/run_batch.py urls.csv --out outputs/october_batch.csv
 python scripts/run_batch.py urls.csv --stop-after prompts
 python scripts/run_batch.py urls.csv --fresh
+# Force the old one-product-at-a-time behavior (default is 3 in flight)
+python scripts/run_batch.py urls.csv --concurrency 1
 ```
 
 ```bash
@@ -766,14 +775,21 @@ the signal worth sorting by before deciding what to animate),
 off). `status` is `ok`, `failed`, or `blocked` (stopped by the guardrail
 gate - an unsuitable product, not a broken run).
 
-**Sequential, deliberately, with no concurrency across products.** Through
-Agent 5, roughly 97% of a product's time is GPU/local-model-bound (Agents
-1 and 5 share the same Ollama model as Agent 4's ComfyUI instance shares
-the GPU); the LLM-bound stages (Agents 2, 3, and now Agent 2's Tavily
-calls) are a few percent of the total, so overlapping them across products
-buys single-digit-percent speedup for real implementation complexity.
-Sequential isn't the "simple but slow" option here - it's within a few
-percent of the achievable optimum on one machine with one GPU.
+**Bounded concurrency, with the GPU still serialized.** `--concurrency N`
+(default `settings.max_concurrent_products`, 3) keeps up to N products in
+flight so their Playwright scrapes and cloud/LLM calls overlap, but every GPU
+stage takes the same process-wide slot from `app/core/gpu_manager.py`: at most
+one product uses the RTX 3050 at a time. The scheduler serves waiting stages of
+the *currently loaded* provider first, so a batch finishes all of its Ollama
+work before switching the card to ComfyUI once (bounded by
+`gpu_max_affinity_streak` so ComfyUI cannot be starved), and it evicts the
+previous provider's models on each switch. `--concurrency 1` restores strict
+sequential behavior. This buys the I/O portion of a run (scrape, Tavily, Groq)
+without ever putting two ComfyUI clients or two model loads on the card at
+once - see Image_generation.md and Video_generation.md's ComfyUI-concurrency
+challenges for why that would be actively harmful. GPU queue wait and whether a
+provider swap happened are recorded on each stage's trace
+(`gpu_queue_wait_ms`, `vram_provider_swapped`).
 
 ### Human-in-the-loop review
 

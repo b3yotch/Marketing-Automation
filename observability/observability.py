@@ -339,6 +339,7 @@ class _OpenStage:
         self.span = span
         self.sampler = sampler
         self.usage = usage  # StageUsage: ComfyUI jobs run inside this stage
+        self.meta: dict = {}  # extra stage metadata set after begin_stage (see set_stage_meta)
 
 
 
@@ -468,6 +469,7 @@ def log_stage(
                 "cached": cached,
                 "elapsed_seconds": round(float(elapsed_seconds), 2),
                 **resources,
+                **(opened.meta if opened is not None else {}),
                 **({"comfy": usage_summary} if has_jobs else {}),
             },
             level="DEFAULT" if ok else "ERROR",
@@ -560,6 +562,24 @@ def finish_trace(
     finally:
         _active_parent.set(None)
         _active_usage.set(None)
+
+
+def set_stage_meta(trace: Optional[TraceHandle], stage: str, **meta: Any) -> None:
+    """
+    Adds metadata to an already-open stage span. It is merged into the span's
+    metadata when log_stage() closes it, whichever code path closes it (success,
+    _fail, abort_trace), so callers do not have to thread it through each exit.
+    Used by the GPU lease for `gpu_queue_wait_ms`, `vram_provider_swapped`, etc.
+    Never raises; a no-op when tracing is off or the stage is not open.
+    """
+    if trace is None or not meta:
+        return
+    try:
+        opened = trace.open_spans.get(stage)
+        if opened is not None:
+            opened.meta.update({k: v for k, v in meta.items() if v is not None})
+    except Exception as exc:
+        print(f"[observability] failed to set stage metadata for '{stage}': {exc}")
 
 
 def abort_trace(trace: Optional[TraceHandle], reason: str = "interrupted") -> None:
