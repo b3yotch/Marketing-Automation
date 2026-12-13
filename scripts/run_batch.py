@@ -20,6 +20,7 @@ Usage:
     python scripts/run_batch.py urls.csv --out outputs/october_batch.csv
     python scripts/run_batch.py urls.csv --fresh
     python scripts/run_batch.py urls.csv --stop-after prompts
+    python scripts/run_batch.py urls.csv --concurrency 1
     python scripts/run_batch.py urls.csv --verbose
 
 --stop-after {research,creative,prompts,images,selection} stops earlier
@@ -27,14 +28,15 @@ still; `selection` is the default and `videos` is deliberately not an
 accepted value here (use generate_videos.py, which exists precisely so
 that spending ~15-28 min/product is always an explicit act).
 
-Concurrency: none, deliberately. ~88% of a run through Agent 5 is
-GPU-serialized (ComfyUI for Agent 4, Ollama for Agents 1 and 5, one
-RTX 3050 between them), so overlapping products cannot use hardware that
-isn't there - and ComfyUI's single-threaded server actively misbehaves
-under concurrent clients (see Video_generation.md Challenges 4 and 5: a
-poll landing mid-step fails, and a timeout-triggered interrupt() can kill
-another product's still-running job). Sequential isn't the slow-but-simple
-option here; it's within a few percent of the achievable optimum.
+Concurrency: bounded, not free-for-all. `--concurrency N` keeps up to N
+products in flight (Playwright scrape, Tavily/Groq cloud work), but every
+GPU stage still takes the same single slot from app/core/gpu_manager.py:
+only one of them can use the RTX 3050 at a time, and the provider-affinity
+scheduler keeps Ollama or ComfyUI loaded for a whole batch of stages before
+switching. The concurrency is therefore for the ~12-16% of a run that is
+I/O, not for the GPU. `--concurrency 1` restores the old strictly
+sequential behavior. ComfyUI's single-threaded server still never sees two
+clients because the GPU lease wraps the entire image/video stage.
 
 Failure isolation: per-row. `run_product` never raises for a stage failure
 and never exits, so a bad URL costs that row and nothing else. No
@@ -56,6 +58,8 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from observability import observability as obs  # noqa: E402
+from app.core.config import settings  # noqa: E402
+from app.core.gpu_manager import get_gpu_manager  # noqa: E402
 from app.core.manifest import ManifestWriter, default_manifest_path, read_urls  # noqa: E402
 from app.core.pipeline import (  # noqa: E402
     LANGGRAPH_CHECKPOINT_DB,
@@ -157,7 +161,20 @@ async def main() -> None:
         action="store_true",
         help="Print each stage's full JSON output (noisy - intended for a one-URL run)",
     )
+    parser.add_argument(
+        "--concurrency",
+        type=int,
+        default=settings.max_concurrent_products,
+        help=(
+            "Products in flight at once (default: %(default)s). Only one of them "
+            "can hold the GPU at a time; the rest overlap scrape/cloud work. "
+            "Use 1 for strictly sequential behavior."
+        ),
+    )
     args = parser.parse_args()
+    concurrency = max(1, args.concurrency)
+    if concurrency != args.concurrency:
+        print(f"⚠ --concurrency {args.concurrency} is invalid; using 1.", file=sys.stderr)
 
     urls = read_urls(args.source, PROJECT_ROOT)
     if not urls:
@@ -166,65 +183,83 @@ async def main() -> None:
 
     out_path = Path(args.out) if args.out else default_manifest_path(PROJECT_ROOT, "batch")
 
-    print(f"{len(urls)} product(s) to process, through stage '{args.stop_after}'.")
+    print(
+        f"{len(urls)} product(s) to process, through stage '{args.stop_after}' "
+        f"({concurrency} in flight)."
+    )
     print(obs.startup_check())
     print(f"Manifest: {out_path}\n")
 
-    results: list[ProductRunResult] = []
+    # One slot per in-flight product. This bounds Playwright/browser memory and
+    # outstanding cloud requests; the GPU itself is separately serialised by
+    # gpu_manager, so N products can be "in flight" while only one uses the card.
+    results: list[ProductRunResult | None] = [None] * len(urls)
     batch_start = time.perf_counter()
 
-    # One AsyncSqliteSaver for the whole batch rather than one per product:
-    # every row would otherwise open and close the same sqlite file, and
-    # the connection is cheap to hold for the duration of a run that is
-    # sequential anyway.
+    async def run_one(index: int, url: str, manifest: ManifestWriter, checkpointer) -> None:
+        prefix = f"[{index}/{len(urls)}] "
+        async with semaphore:
+            print(f"{prefix}{url}", flush=True)
+            result = await run_product(
+                url,
+                stop_after=args.stop_after,
+                fresh=args.fresh,
+                checkpointer=checkpointer,
+                verbose=args.verbose,
+                prefix=prefix,
+                run_label="batch",
+                session_id=out_path.stem,
+            )
+
+            # Manifest writes are locked internally, so concurrent completions
+            # cannot interleave a row or a flush.
+            await manifest.write(result)
+            results[index - 1] = result
+
+            if result.ok:
+                print(
+                    f"{prefix}✓ {result.stage_reached} in "
+                    f"{_fmt_duration(result.total_elapsed_seconds)}\n",
+                    flush=True,
+                )
+            elif result.status == "blocked":
+                print(
+                    f"{prefix}⛔ blocked at guardrails "
+                    f"({result.guardrail_blocked_by}): "
+                    f"{(result.guardrail_reason or '')[:120]}\n",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"{prefix}✗ failed at {result.failed_stage}: "
+                    f"{(result.error or '')[:120]}\n",
+                    flush=True,
+                )
+
+    # One AsyncSqliteSaver for the whole batch rather than one per product: all
+    # products share the connection, and open_checkpointer enables WAL so their
+    # concurrent checkpoint reads/writes queue instead of failing with
+    # "database is locked".
+    semaphore = asyncio.Semaphore(concurrency)
     try:
         with ManifestWriter(out_path) as manifest:
             async with open_checkpointer(LANGGRAPH_CHECKPOINT_DB) as checkpointer:
-                for i, url in enumerate(urls, start=1):
-                    prefix = f"[{i}/{len(urls)}] "
-                    print(f"{prefix}{url}", flush=True)
-
-                    result = await run_product(
-                        url,
-                        stop_after=args.stop_after,
-                        fresh=args.fresh,
-                        checkpointer=checkpointer,
-                        verbose=args.verbose,
-                        prefix=prefix,
-                        run_label="batch",
-                        session_id=out_path.stem,
-                    )
-
-                    results.append(result)
-                    manifest.write(result)
-
-                    if result.ok:
-                        print(
-                            f"{prefix}✓ {result.stage_reached} in "
-                            f"{_fmt_duration(result.total_elapsed_seconds)}\n",
-                            flush=True,
-                        )
-                    elif result.status == "blocked":
-                        print(
-                            f"{prefix}⛔ blocked at guardrails "
-                            f"({result.guardrail_blocked_by}): "
-                            f"{(result.guardrail_reason or '')[:120]}\n",
-                            flush=True,
-                        )
-                    else:
-                        print(
-                            f"{prefix}✗ failed at {result.failed_stage}: "
-                            f"{(result.error or '')[:120]}\n",
-                            flush=True,
-                        )
+                await asyncio.gather(
+                    *(run_one(i, url, manifest, checkpointer) for i, url in enumerate(urls, start=1))
+                )
     except KeyboardInterrupt:
         # Everything finished so far is already on disk (checkpoints) and
         # in the manifest (flushed per row), so an interrupt is a pause,
         # not a loss - re-running the same command picks up where this
         # stopped at checkpoint-hit cost for the rows already done.
         print("\n\nInterrupted. Completed rows are checkpointed and in the manifest.", flush=True)
+    finally:
+        # End of run: the GPU queue is empty, so release both runtimes' VRAM.
+        # No-op when the queue is somehow still busy or the layer is disabled.
+        await get_gpu_manager().flush_if_idle()
 
-    _print_summary(results, len(urls), time.perf_counter() - batch_start, out_path)
+    completed = [r for r in results if r is not None]
+    _print_summary(completed, len(urls), time.perf_counter() - batch_start, out_path)
 
 
 if __name__ == "__main__":

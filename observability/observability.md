@@ -12,7 +12,7 @@ bulk-processing layer were built:
    from an 8-hour batch.
 2. **Human-in-the-loop (HITL) review** - a gate between Agent 5 (Image
    Selection) and Agent 6 (Video Generation) where a person looks at what
-   Agent 5 picked and approves or rejects each product before ~15-28 GPU-
+   Agent 5 picked and approves or rejects each product before ~33 GPU-
    minutes are spent on it. The approve/reject decision is recorded as a
    score on the *same trace* that recorded what the pipeline did, which is
    what turns a one-off approval log into the start of an eval dataset.
@@ -233,24 +233,6 @@ Names: `research`, `creative`, `prompts`, `images`, `selection`, `videos`.
 | `comfy` metadata | For `images`/`videos` stages that ran ComfyUI jobs in this process: the stage's usage summary (jobs, ok/timed-out/failed, GPU seconds, wasted GPU seconds, waste %, retries, energy, duty cycle, unreconciled jobs). Absent when the stage ran no jobs (e.g. a thread that was already complete), so zero jobs is not a failure. |
 | Level | `DEFAULT` on success, `ERROR` on failure, with the error text as `status_message` |
 
-### Checkpoint hits and why reruns are fast
-
-A completed stage is served from its checkpoint, not recomputed. The
-pipeline prints `↺ checkpoint` for it and `log_stage` records `cached=true`
-with a ~0 duration; `elapsed_seconds` keeps the stage's original compute
-time so a trace still shows what the work cost. This is the main reason a
-rerun is much faster than a cold run.
-
-Latest sweater run (2026-12-06): research was a checkpoint hit; the batch
-through selection took 304.5s (guardrails 13.1s, creative 9.7s, prompts
-38.0s, images 207.2s for 5 images, selection 35.1s). A second pass through
-selection reported `↺ checkpoint` for research, guardrails, creative,
-prompts, images, and selection, so the finished images stage was not
-recomputed. The video pass then took 923.7s (922.7s stage) for 2 videos,
-with 0 retries - the third theme was `skipped_not_approved`. The jeans
-product produced 3 videos in 1,662.0s. On a rerun, the only new GPU work is
-the stage that had not finished.
-
 ### Scores
 
 | Score | Written by | Meaning |
@@ -354,6 +336,20 @@ end stays in `jobs_unreconciled`. This also records, via
 `produced_after_client_gave_up`, how often a timed-out job produced its images
 anyway (now expected to be false, since the job is interrupted). A job that
 was only dequeued never ran and is not reconciled.
+
+**GPU lease metadata on stage spans.** Each stage that takes the GPU does so through
+`gpu_manager.lease()` (see the README's "GPU / VRAM management"), which records on the
+stage span, via `obs.set_stage_meta()` (merged when the stage closes, whichever path
+closes it): `gpu_provider` (`ollama`/`comfyui`), `gpu_profile`, `gpu_queue_wait_ms`
+(time waiting for the lock), `vram_provider_swapped` (true when a provider change
+triggered an eviction), `gpu_previous_provider` (`"none"` for the first lease of a
+process, when what is resident is unknown), and on a swap `gpu_evicted` (Ollama model
+names, or `["comfyui"]`), `gpu_switch_ms`, and whole-card `gpu_mem_before_switch_mib` /
+`gpu_mem_after_switch_mib`. The before/after pair is how to tell whether an eviction
+actually freed memory. The lease is taken *before* the stage span opens, so the
+stage's elapsed time, samplers and `gpu_duty_pct` exclude waiting and eviction. A stage
+that is a checkpoint hit (flat JSON, or a finished LangGraph thread) takes no lease and
+has none of these keys.
 
 **Timeouts and cancellation.** Three changes to the ComfyUI clients, in
 `comfyui_client.py` and `video_comfyui_client.py`; the error strings the graph
@@ -470,14 +466,10 @@ between a batch and its review - which could be hours or days.
 
 ### `scripts/review.py`
 
-Walks every `status=ok` row of a batch manifest and asks for a decision
-**per theme**, not per product.
+Walks every `status=ok` row of a batch manifest and asks for a decision.
 
 1. **Loads Agent 5's checkpointed selection** for the URL
-   (`load_stage(url, "selection", ImageSelectionOutput)`), and Agent 4's
-   candidates when that stage is available (it is LangGraph-checkpointed,
-   not JSON-checkpointed, so the fallback is the selected image's own
-   `theme_N` folder, which holds every candidate anyway).
+   (`load_stage(url, "selection", ImageSelectionOutput)`).
 2. **Prints every theme** with its status and the path of the image it
    chose, plus any scalar score/rationale-like fields on the theme record.
    Those extras are found by field-*name pattern* (`score`, `rationale`,
@@ -486,30 +478,24 @@ Walks every `status=ok` row of a batch manifest and asks for a decision
    `open` on macOS, `xdg-open` elsewhere): by default only the themes
    Agent 5 selected **below its threshold** - the ones it wasn't sure
    about, where a human look is worth most. `--open-all` opens every
-   selected image (and every candidate when replacing); `--no-open` opens
-   none.
-4. **Prompts per theme** `y` approve / `n` choose another candidate / `s`
-   skip this theme / `a` approve all remaining themes of the product. On
-   `n`, every candidate Agent 4 generated for that theme is listed (and
-   opened unless `--no-open`) so the reviewer picks the frame to animate.
-5. **Writes the decision immediately** to the approvals CSV as
-   `url,theme,decision,note,image_path,...`, where `theme` is the
-   `source_setting` (not a list index - skipped themes make positions
-   drift). Then calls `obs.score_trace_by_id(trace_id, "human_approval",
-   1|0, comment)`, scoring 1 when at least one theme was approved/replaced.
-6. **Resumes per theme.** Re-running on the same manifest keeps earlier
-   decisions and asks only about undecided themes. The approvals file is
-   opened in append mode, and consumers treat the last row per
-   (URL, theme) as the decision. A product-level row (`theme=""`, the old
-   schema) still means "all themes"; old files are migrated in place.
+   selected image; `--no-open` opens none; `v` at the prompt opens all of
+   the current product's images on demand.
+4. **Prompts** `y` approve / `n` reject (with an optional reason) / `v`
+   view all / `s` skip for now.
+5. **Writes the decision immediately** to the approvals CSV, then calls
+   `obs.score_trace_by_id(trace_id, "human_approval", 1|0, comment)`.
+6. **Resumes.** Re-running on the same manifest keeps earlier approved/
+   rejected decisions and asks only about unreviewed or skipped products.
+   The approvals file is opened in append mode, and a product that was
+   skipped and later decided has two rows - consumers treat the last row
+   per URL as the decision.
 
-If the selection checkpoint can't be loaded, the script says so loudly and
-falls back to a single product-level question rather than pretending it
-showed you the images: reviewing without seeing anything is exactly what
-the gate exists to prevent.
+If the selection checkpoint can't be loaded, the script says so loudly
+rather than falling back to a bare prompt: reviewing without seeing
+anything is exactly what the gate exists to prevent.
 
-`--auto-approve-clean` skips the prompt for themes Agent 5 did not flag.
-It weakens the gate, so it is opt-in.
+`--auto-approve-clean` skips the prompt for products with no flagged
+themes. It weakens the gate, so it is opt-in.
 
 ### `scripts/generate_videos.py`
 
@@ -518,7 +504,7 @@ It weakens the gate, so it is opt-in.
 | Positional URLs, or `--csv` | None - typing each URL is itself the human decision |
 | `--from-results <manifest> --rows 3,7` | None - hand-picking rows is the human decision |
 | `--from-results <manifest>` (no `--rows`) | **Refuses** unless `--approvals <file>` or `--force` is also given |
-| Any of the above plus `--approvals <file>` | A product with no approved theme is dropped; rejected themes are skipped and replaced images are used, while the rest of that product still runs |
+| Any of the above plus `--approvals <file>` | Rows not marked `approved` are dropped and listed as skipped |
 
 The gate targets exactly one path: "animate everything that worked", the
 one that could spend every GPU-hour in a batch on Agent 5's unaudited
@@ -555,10 +541,6 @@ judgment.
 - `review.py`, end to end in a stand-in project: flagged-only opening,
   `v`, `--open-all`, `--no-open`, a missing selection checkpoint, and
   resume with the last-row-wins approvals file.
-- Real end-to-end timings on the target machine: the latest sweater run's
-  batch through selection took 304.5s, its video pass took 923.7s for 2
-  videos, and checkpoint hits showed `cached=true` with a ~0 span duration.
-  The jeans product produced 3 videos in 1,662.0s.
 
 **Verified for the ComfyUI usage work (sandbox: Linux, Python 3.12,
 `langfuse==5.0.2`, `langgraph-checkpoint 4.3.1`; fake ComfyUI and fake
@@ -602,7 +584,31 @@ queue semantics: first unfinished prompt running, the rest pending)**
   `/queue` + `/interrupt` traffic; an image dropped connection is now retried
   until the deadline), whose new behaviour is asserted separately. 55 tests pass.
 
+**Verified for the GPU lease (fake Ollama + ComfyUI endpoints; 17 unit tests, plus
+the real `run_product` with the real checkpoint module)**
+
+- Eviction requests are exactly `GET /api/ps` then `POST /api/generate
+  {"model": ..., "keep_alive": 0}` per loaded model, and `POST /free
+  {"unload_models": true, "free_memory": true}`; one model failing does not stop the
+  rest; unreachable servers and HTTP errors never raise (a down server is silent, an
+  HTTP error is a warning).
+- Hand-over sequence over `ollama, ollama, comfyui, comfyui, ollama`: evictions happen
+  only on a provider change, the first lease of a process evicts the other provider,
+  before/after memory is recorded around the swap.
+- Strict concurrency 1 across five contending tasks; the lock is released when the body
+  raises, when the holder is cancelled, and a cancel midway through an eviction forces
+  another eviction next time; one manager survives several event loops.
+- Through `run_product` for one product: the eviction request sequence is `free, ps,
+  unload, unload, free`, the per-stage metadata matches, creative/prompts carry no GPU
+  keys, and a second run where every stage is a checkpoint hit (including the finished
+  image thread) makes no eviction request at all.
+
 **Not verified (needs your machine)**
+
+- That `POST /free` and `keep_alive: 0` actually release VRAM on ComfyUI 0.28.0 / your
+  Ollama version, and how long the release takes (`gpu_evict_settle_seconds` defaults
+  to 2 s). The first real batch answers it: compare `gpu_mem_before_switch_mib` with
+  `gpu_mem_after_switch_mib` and the next job's `gpu_mem_start_mib`.
 
 - Whether ComfyUI 0.28.0's `/interrupt` honours a `prompt_id` in the body (if it
   ignores it, it interrupts whatever is running, which is the same job in the
@@ -791,7 +797,10 @@ of every run.
 | `app/agents/image_generation/nodes.py`, `app/agents/video_generation/nodes.py` | `generate_node` wrapped in `obs.comfy_job`; outcome classification; `finalize_node` reconciles abandoned jobs |
 | `app/agents/image_generation/comfyui_client.py` | Read-only probes `queue_snapshot()`, `system_stats()`, `get_history_entry()` (best-effort, never raise; inherited by the video client); `cancel_job()` and `image_timeout_seconds()`; `wait_for_completion` retries failed polls and cancels the job on timeout. |
 | `app/agents/video_generation/video_comfyui_client.py` | On timeout uses the targeted `cancel_job()` instead of a blanket interrupt. |
-| `app/core/config.py` | Added `comfyui_image_timeout_base_seconds` / `comfyui_image_timeout_per_image_seconds`. |
+| `app/core/config.py` | Added `comfyui_image_timeout_base_seconds` / `comfyui_image_timeout_per_image_seconds`, and the GPU settings (`gpu_manage_vram`, `gpu_profile`, `gpu_evict_timeout_seconds`, `gpu_evict_settle_seconds`). |
+| `app/core/gpu_manager.py` | VRAM eviction helpers, hardware profiles, and the `lease()` context manager (lock + provider hand-over + measurements). |
+| `app/core/langgraph_checkpoint.py` | Added `is_complete()`: true when a LangGraph thread already finished, so its GPU stage can skip the lease. |
+| `tests/gpu/` | GPU manager unit tests (eviction helpers, hand-over, lock semantics) against the fake Ollama/ComfyUI endpoints |
 | `tests/obs/` | Fake ComfyUI, fake `nvidia-smi`, stub overlay, differential / trace-content / unit / integration / allow-list tests |
 | `app/core/manifest.py` | `trace_id` column in the results manifest; `read_manifest_rows()` |
 | `scripts/review.py` | HITL review: shows and opens selected images, writes approvals, scores the trace |

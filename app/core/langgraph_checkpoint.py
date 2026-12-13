@@ -52,3 +52,17 @@ async def run_checkpointed(graph, config: dict, fresh_input: dict, output_key: s
         return await graph.ainvoke(None, config)
 
     return await graph.ainvoke(fresh_input, config)
+
+
+async def is_complete(graph, config: dict, output_key: str) -> bool:
+    """
+    True when this thread already finished, i.e. run_checkpointed() would return
+    the stored state without running anything. Callers use it to skip acquiring
+    the GPU for a stage that will not touch it. Any failure answers False: when
+    in doubt, take the GPU rather than risk running a stage without it.
+    """
+    try:
+        snapshot = await graph.aget_state(config)
+        return snapshot.values.get(output_key) is not None
+    except Exception:
+        return False

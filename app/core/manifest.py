@@ -22,6 +22,7 @@ the design discussion) actually wanted.
 
 from __future__ import annotations
 
+import asyncio
 import csv
 from datetime import datetime, timezone
 from pathlib import Path
@@ -59,6 +60,9 @@ class ManifestWriter:
         self.path = path
         self._fh = None
         self._writer = None
+        # Concurrent product tasks share one writer. Created lazily inside the
+        # running loop so the object is still constructible outside asyncio.
+        self._lock: asyncio.Lock | None = None
 
     def __enter__(self) -> "ManifestWriter":
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -72,29 +76,32 @@ class ManifestWriter:
         if self._fh is not None:
             self._fh.close()
 
-    def write(self, result: ProductRunResult) -> None:
-        self._writer.writerow(
-            {
-                "url": result.url,
-                "status": result.status,
-                "stage_reached": result.failed_stage or result.stage_reached,
-                "error": (result.error or "").replace("\n", " ")[:500],
-                "guardrail": result.guardrail_blocked_by or "",
-                "guardrail_reason": (result.guardrail_reason or "").replace("\n", " ")[:300],
-                "themes_completed": result.themes_fraction,
-                "total_images": result.total_images,
-                # "; " not "," so the field stays readable even though the
-                # csv module would quote a comma-separated one correctly.
-                "selection_flags": "; ".join(result.selection_flags),
-                "videos_generated": (
-                    "" if result.videos_generated is None else result.videos_generated
-                ),
-                "elapsed_seconds": f"{result.total_elapsed_seconds:.1f}",
-                "finished_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "trace_id": result.trace_id or "",
-            }
-        )
-        self._fh.flush()
+    async def write(self, result: ProductRunResult) -> None:
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        async with self._lock:
+            self._writer.writerow(
+                {
+                    "url": result.url,
+                    "status": result.status,
+                    "stage_reached": result.failed_stage or result.stage_reached,
+                    "error": (result.error or "").replace("\n", " ")[:500],
+                    "guardrail": result.guardrail_blocked_by or "",
+                    "guardrail_reason": (result.guardrail_reason or "").replace("\n", " ")[:300],
+                    "themes_completed": result.themes_fraction,
+                    "total_images": result.total_images,
+                    # "; " not "," so the field stays readable even though the
+                    # csv module would quote a comma-separated one correctly.
+                    "selection_flags": "; ".join(result.selection_flags),
+                    "videos_generated": (
+                        "" if result.videos_generated is None else result.videos_generated
+                    ),
+                    "elapsed_seconds": f"{result.total_elapsed_seconds:.1f}",
+                    "finished_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "trace_id": result.trace_id or "",
+                }
+            )
+            self._fh.flush()
 
 
 def read_manifest_rows(path: Path) -> list[dict]:
