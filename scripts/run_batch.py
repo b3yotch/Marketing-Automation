@@ -22,6 +22,13 @@ Usage:
     python scripts/run_batch.py urls.csv --stop-after prompts
     python scripts/run_batch.py urls.csv --concurrency 1
     python scripts/run_batch.py urls.csv --verbose
+    python scripts/run_batch.py urls.csv --high urgent.csv --high https://store.com/products/widget
+
+Priority: an optional `priority` column in the CSV (high / normal / low; blank = normal)
+and/or `--high <url-or-file>` (repeatable) puts those products first. Products are
+processed high, then normal, then low, in input order within each level. It only changes
+ORDER - nothing is skipped. A `--high` URL that is not in the batch is reported and
+ignored, not added.
 
 --stop-after {research,creative,prompts,images,selection} stops earlier
 still; `selection` is the default and `videos` is deliberately not an
@@ -60,7 +67,13 @@ sys.path.insert(0, str(PROJECT_ROOT))
 from observability import observability as obs  # noqa: E402
 from app.core.config import settings  # noqa: E402
 from app.core.gpu_manager import get_gpu_manager  # noqa: E402
-from app.core.manifest import ManifestWriter, default_manifest_path, read_urls  # noqa: E402
+from app.core.manifest import (  # noqa: E402
+    ManifestWriter,
+    default_manifest_path,
+    read_high_urls,
+    read_requests,
+)
+from app.core.priority import describe, mark_high, sort_by_priority  # noqa: E402
 from app.core.pipeline import (  # noqa: E402
     LANGGRAPH_CHECKPOINT_DB,
     STAGE_ORDER,
@@ -162,6 +175,14 @@ async def main() -> None:
         help="Print each stage's full JSON output (noisy - intended for a one-URL run)",
     )
     parser.add_argument(
+        "--high",
+        action="append",
+        default=[],
+        metavar="URL_OR_FILE",
+        help="Process this URL (or every URL in this file) first. Repeatable. "
+        "Only affects URLs that are already in the batch.",
+    )
+    parser.add_argument(
         "--concurrency",
         type=int,
         default=settings.max_concurrent_products,
@@ -176,15 +197,26 @@ async def main() -> None:
     if concurrency != args.concurrency:
         print(f"⚠ --concurrency {args.concurrency} is invalid; using 1.", file=sys.stderr)
 
-    urls = read_urls(args.source, PROJECT_ROOT)
-    if not urls:
+    try:
+        requests = read_requests(args.source, PROJECT_ROOT)
+        high_urls = read_high_urls(args.high, PROJECT_ROOT)
+    except (ValueError, FileNotFoundError) as exc:
+        # A bad priority value or a missing --high file fails here, not hours into a run.
+        parser.error(str(exc))
+    if not requests:
         print(f"No URLs found in {args.source}", file=sys.stderr)
         sys.exit(1)
+    requests, unmatched = mark_high(requests, high_urls)
+    if unmatched:
+        print(f"⚠ {len(unmatched)} --high URL(s) are not in this batch and were ignored:", file=sys.stderr)
+        for u in unmatched:
+            print(f"    {u}", file=sys.stderr)
+    requests = sort_by_priority(requests)
 
     out_path = Path(args.out) if args.out else default_manifest_path(PROJECT_ROOT, "batch")
 
     print(
-        f"{len(urls)} product(s) to process, through stage '{args.stop_after}' "
+        f"{describe(requests)} to process, through stage '{args.stop_after}' "
         f"({concurrency} in flight)."
     )
     print(obs.startup_check())
@@ -193,13 +225,15 @@ async def main() -> None:
     # One slot per in-flight product. This bounds Playwright/browser memory and
     # outstanding cloud requests; the GPU itself is separately serialised by
     # gpu_manager, so N products can be "in flight" while only one uses the card.
-    results: list[ProductRunResult | None] = [None] * len(urls)
+    results: list[ProductRunResult | None] = [None] * len(requests)
     batch_start = time.perf_counter()
 
-    async def run_one(index: int, url: str, manifest: ManifestWriter, checkpointer) -> None:
-        prefix = f"[{index}/{len(urls)}] "
+    async def run_one(index: int, req, manifest: ManifestWriter, checkpointer) -> None:
+        url = req.url
+        prefix = f"[{index}/{len(requests)}] "
+        tag = "" if req.priority.label == "normal" else f"  [{req.priority.label}]"
         async with semaphore:
-            print(f"{prefix}{url}", flush=True)
+            print(f"{prefix}{url}{tag}", flush=True)
             result = await run_product(
                 url,
                 stop_after=args.stop_after,
@@ -209,6 +243,7 @@ async def main() -> None:
                 prefix=prefix,
                 run_label="batch",
                 session_id=out_path.stem,
+                priority=req.priority.label,
             )
 
             # Manifest writes are locked internally, so concurrent completions
@@ -245,7 +280,7 @@ async def main() -> None:
         with ManifestWriter(out_path) as manifest:
             async with open_checkpointer(LANGGRAPH_CHECKPOINT_DB) as checkpointer:
                 await asyncio.gather(
-                    *(run_one(i, url, manifest, checkpointer) for i, url in enumerate(urls, start=1))
+                    *(run_one(i, req, manifest, checkpointer) for i, req in enumerate(requests, start=1))
                 )
     except KeyboardInterrupt:
         # Everything finished so far is already on disk (checkpoints) and
@@ -259,7 +294,7 @@ async def main() -> None:
         await get_gpu_manager().flush_if_idle()
 
     completed = [r for r in results if r is not None]
-    _print_summary(completed, len(urls), time.perf_counter() - batch_start, out_path)
+    _print_summary(completed, len(requests), time.perf_counter() - batch_start, out_path)
 
 
 if __name__ == "__main__":

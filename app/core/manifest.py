@@ -28,6 +28,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from app.core.pipeline import ProductRunResult
+from app.core.priority import Priority, UrlRequest, parse_priority
 
 COLUMNS = [
     "url",
@@ -45,6 +46,7 @@ COLUMNS = [
     "trace_id",         # Langfuse trace id - blank when tracing isn't configured;
                          # scripts/review.py uses this to attach the HITL decision
                          # to the right trace without needing the original object
+    "priority",         # high | normal | low - the order this product was queued in
 ]
 
 
@@ -99,6 +101,7 @@ class ManifestWriter:
                     "elapsed_seconds": f"{result.total_elapsed_seconds:.1f}",
                     "finished_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                     "trace_id": result.trace_id or "",
+                    "priority": getattr(result, "priority", "normal"),
                 }
             )
             self._fh.flush()
@@ -109,6 +112,12 @@ def read_manifest_rows(path: Path) -> list[dict]:
     same 'open a results manifest as plain dicts' operation."""
     with path.open(newline="", encoding="utf-8-sig") as fh:
         return list(csv.DictReader(fh))
+
+
+def row_priority(row: dict) -> Priority:
+    """Priority recorded on a manifest row. Manifests written before the column existed
+    (or hand-edited ones) read as normal rather than failing."""
+    return parse_priority(row.get("priority"), strict=False)
 
 
 def default_manifest_path(project_root: Path, kind: str) -> Path:
@@ -122,8 +131,27 @@ def default_manifest_path(project_root: Path, kind: str) -> Path:
 
 
 def read_urls(source: str, project_root: Path) -> list[str]:
+    """The URLs of `read_requests`, in the same order (kept for existing callers)."""
+    return [r.url for r in read_requests(source, project_root)]
+
+
+def read_high_urls(values: list[str], project_root: Path) -> list[str]:
+    """The URLs named by repeated `--high` options. Each value is a URL or a path to a
+    CSV/list of URLs (same formats as the main input)."""
+    out: list[str] = []
+    for value in values:
+        out.extend(read_urls(value, project_root))
+    return out
+
+
+def read_requests(source: str, project_root: Path) -> list[UrlRequest]:
     """
     Accepts either a bare URL or a path to a CSV of them.
+
+    An optional `priority` column (high / normal / low, blank = normal) sets each URL's
+    priority; an unrecognised value raises ValueError naming the row, so a typo fails at
+    start-up instead of silently running as normal. A URL that appears twice keeps its
+    first position and takes the HIGHER of its priorities.
 
     The CSV may have a header row with a `url` column (extra columns are
     ignored, so you can keep notes/SKUs alongside), or be a plain
@@ -135,7 +163,7 @@ def read_urls(source: str, project_root: Path) -> list[str]:
     manifest).
     """
     if source.startswith("http://") or source.startswith("https://"):
-        return [source]
+        return [UrlRequest(source)]
 
     path = Path(source)
     if not path.is_absolute():
@@ -143,29 +171,45 @@ def read_urls(source: str, project_root: Path) -> list[str]:
     if not path.exists():
         raise FileNotFoundError(f"No such URL source: {source}")
 
-    urls: list[str] = []
+    requests: list[UrlRequest] = []
     with path.open(newline="", encoding="utf-8-sig") as fh:
         reader = csv.reader(fh)
-        rows = [r for r in reader if r and any(cell.strip() for cell in r)]
+        # Keep the csv record number alongside each non-blank row: error messages
+        # name the row a user sees in the file, so blank lines must still count.
+        numbered = [
+            (n, r)
+            for n, r in enumerate(reader, start=1)
+            if r and any(cell.strip() for cell in r)
+        ]
 
-    if not rows:
+    if not numbered:
         return []
 
-    header = [c.strip().lower() for c in rows[0]]
+    header = [c.strip().lower() for c in numbered[0][1]]
+    pidx = header.index("priority") if "priority" in header else None
     if "url" in header:
         idx = header.index("url")
-        body = rows[1:]
+        body = numbered[1:]
     else:
         idx = 0
-        body = rows
+        body = numbered
+        pidx = None  # a headerless list has no priority column
 
-    for row in body:
+    positions: dict[str, int] = {}
+    for n, row in body:
         if idx >= len(row):
             continue
         value = row[idx].strip()
         if not value or value.startswith("#"):
             continue
-        if value not in urls:
-            urls.append(value)
+        raw = row[pidx] if pidx is not None and pidx < len(row) else ""
+        prio = parse_priority(raw, where=f"{path.name}, row {n}: {value}")
+        if value in positions:
+            pos = positions[value]
+            if prio < requests[pos].priority:
+                requests[pos] = UrlRequest(value, prio)
+        else:
+            positions[value] = len(requests)
+            requests.append(UrlRequest(value, prio))
 
-    return urls
+    return requests

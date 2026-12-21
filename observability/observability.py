@@ -363,6 +363,7 @@ def start_trace(
     run_label: str,
     session_id: str | None = None,
     product: str | None = None,
+    priority: str | None = None,
 ) -> Optional[TraceHandle]:
     """
     One trace per product per command invocation. `run_label` ("batch" |
@@ -373,6 +374,8 @@ def start_trace(
     Langfuse *session* (the scripts pass the manifest's file stem, so a
     batch in Langfuse and its results CSV share a name); `product` is the
     URL slug, stored as trace metadata so traces can be filtered per product.
+    `priority` ("high" / "normal" / "low") is stored as metadata and as a
+    `priority:<level>` tag, which is what the Langfuse trace list filters on.
 
     `propagate_attributes` must wrap the root span's creation for the tags
     and name to land on the trace - it only affects spans created inside
@@ -386,7 +389,12 @@ def start_trace(
         trace_meta = {"run_label": run_label}
         if product:
             trace_meta["product"] = product[:200]
-        attrs: dict[str, Any] = {"trace_name": name, "tags": [run_label], "metadata": trace_meta}
+        tags = [run_label]
+        if priority:
+            # a tag as well as metadata: tags are what the Langfuse trace list filters on
+            trace_meta["priority"] = priority
+            tags.append(f"priority:{priority}")
+        attrs: dict[str, Any] = {"trace_name": name, "tags": tags, "metadata": trace_meta}
         if session_id:
             attrs["session_id"] = session_id[:200]
         with propagate_attributes(**attrs):

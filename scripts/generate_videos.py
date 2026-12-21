@@ -27,6 +27,17 @@ Three ways to say which products:
 `--rows` is 1-based over the *data* rows of the manifest (row 1 = first
 product, not the header), and accepts ranges.
 
+## Priority
+
+Video jobs are ~33 minutes each, so the order matters. Products are run high priority
+first, then normal, then low, in input order within a level. Priority comes from the
+`priority` column of the batch manifest (`run_batch.py` writes it, so `--from-results`
+inherits the order the batch used), from a `priority` column in a `--csv` file, or from
+`--high <url-or-file>` (repeatable) to raise specific products now. Selection (which
+products) is untouched: `--high` only reorders URLs that are already selected, and a
+`--high` URL that is not selected is reported and ignored - it is NOT added, because
+that would start a ~33-minute job nobody asked for. Priority never skips a product.
+
 Because a mistake here costs hours rather than seconds, the script prints
 the selection and a time estimate and asks for confirmation before
 starting. `--yes` skips that, for when this is driven from another script
@@ -78,9 +89,12 @@ from app.core.gpu_manager import get_gpu_manager  # noqa: E402
 from app.core.manifest import (  # noqa: E402
     ManifestWriter,
     default_manifest_path,
+    read_high_urls,
     read_manifest_rows,
-    read_urls,
+    read_requests,
+    row_priority,
 )
+from app.core.priority import UrlRequest, describe, mark_high, sort_by_priority  # noqa: E402
 from app.core.pipeline import (  # noqa: E402
     LANGGRAPH_CHECKPOINT_DB,
     ProductRunResult,
@@ -124,7 +138,7 @@ def _parse_rows(spec: str) -> list[int]:
     return picked
 
 
-def _select_from_manifest(path: Path, rows_spec: str | None) -> list[str]:
+def _select_from_manifest(path: Path, rows_spec: str | None) -> list[UrlRequest]:
     rows = read_manifest_rows(path)
     if not rows:
         raise ValueError(f"{path} has no data rows")
@@ -133,16 +147,25 @@ def _select_from_manifest(path: Path, rows_spec: str | None) -> list[str]:
         selected = [r for r in rows if (r.get("status") or "").strip() == "ok"]
         if not selected:
             raise ValueError(f"No rows in {path} have status 'ok'")
-        return [r["url"].strip() for r in selected]
+        return [UrlRequest(r["url"].strip(), row_priority(r)) for r in selected]
 
     picked = _parse_rows(rows_spec)
-    out: list[str] = []
+    out: list[UrlRequest] = []
+    positions: dict[str, int] = {}
     for n in picked:
         if n < 1 or n > len(rows):
             raise ValueError(f"--rows {n} is out of range (manifest has {len(rows)} data rows)")
         url = rows[n - 1]["url"].strip()
-        if url not in out:
-            out.append(url)
+        prio = row_priority(rows[n - 1])
+        if url in positions:
+            # A URL can appear on two manifest rows; keep its first position
+            # but let a later row raise its priority, as read_requests does.
+            pos = positions[url]
+            if prio < out[pos].priority:
+                out[pos] = UrlRequest(url, prio)
+        else:
+            positions[url] = len(out)
+            out.append(UrlRequest(url, prio))
     return out
 
 
@@ -178,22 +201,29 @@ def _load_approvals(path: Path) -> tuple[dict[str, str], dict[str, dict[str, dic
 
 
 def _apply_approvals(
-    urls: list[str], approvals_path: Path
-) -> tuple[list[str], dict[str, dict]]:
+    requests: list, approvals_path: Path
+) -> tuple[list, dict[str, dict]]:
     """Filter URLs by the approvals file and build per-URL review constraints.
 
-    Returns (kept_urls, review_by_url) where review_by_url[url] holds
+    Accepts either UrlRequest entries (priority preserved) or plain URL strings
+    (kept for existing callers); each entry is returned in the shape it came in.
+
+    Returns (kept, review_by_url) where review_by_url[url] holds
     `theme_allowlist` (only these source_settings run) and `theme_overrides`
     (setting -> reviewer-chosen image path). A product-level "approved" row
     yields no constraints, so every theme runs exactly as it would without
     review - that keeps old approvals files working unchanged.
     """
     product_level, per_theme = _load_approvals(approvals_path)
-    kept: list[str] = []
+    kept: list = []
     review_by_url: dict[str, dict] = {}
     skipped: list[tuple[str, str]] = []
 
-    for url in urls:
+    for item in requests:
+        if isinstance(item, UrlRequest):
+            req, url = item, item.url
+        else:
+            req, url = item, str(item)
         themes = per_theme.get(url) or {}
         if themes:
             accepted = {
@@ -213,12 +243,12 @@ def _apply_approvals(
                     if entry["decision"] == "replaced" and entry["image_path"]
                 },
             }
-            kept.append(url)
+            kept.append(req)
             continue
 
         decision = product_level.get(url)
         if decision == "approved":
-            kept.append(url)  # no constraints - all themes
+            kept.append(req)  # no constraints - all themes
         else:
             skipped.append((url, decision or "not reviewed"))
 
@@ -315,6 +345,14 @@ async def main() -> None:
         action="store_true",
         help="Bypass the HITL approvals requirement for --from-results with no --rows (use deliberately)",
     )
+    parser.add_argument(
+        "--high",
+        action="append",
+        default=[],
+        metavar="URL_OR_FILE",
+        help="Run this URL (or every URL in this file) first. Repeatable. Only reorders URLs that are "
+        "already selected - it never adds one.",
+    )
     parser.add_argument("--out", default=None, help="Manifest CSV path (default: outputs/video_results_<timestamp>.csv)")
     parser.add_argument("--fresh", action="store_true", help="Ignore existing checkpoints and recompute every stage")
     parser.add_argument("--verbose", action="store_true", help="Print each stage's full JSON output")
@@ -338,33 +376,54 @@ async def main() -> None:
             "  --force                     explicit bypass - no review at all"
         )
 
-    urls: list[str] = []
-    for url in args.urls:
-        if url not in urls:
-            urls.append(url)
-    if args.csv:
-        for url in read_urls(args.csv, PROJECT_ROOT):
-            if url not in urls:
-                urls.append(url)
-    if args.from_results:
-        for url in _select_from_manifest(Path(args.from_results), args.rows):
-            if url not in urls:
-                urls.append(url)
+    requests: list[UrlRequest] = []
+    index: dict[str, int] = {}
 
-    if not urls:
+    def add(req: UrlRequest) -> None:
+        # first position wins; a duplicate can only raise the priority
+        pos = index.get(req.url)
+        if pos is None:
+            index[req.url] = len(requests)
+            requests.append(req)
+        elif req.priority < requests[pos].priority:
+            requests[pos] = UrlRequest(req.url, req.priority)
+
+    try:
+        for url in args.urls:
+            add(UrlRequest(url))
+        if args.csv:
+            for req in read_requests(args.csv, PROJECT_ROOT):
+                add(req)
+        if args.from_results:
+            for req in _select_from_manifest(Path(args.from_results), args.rows):
+                add(req)
+        high_urls = read_high_urls(args.high, PROJECT_ROOT)
+    except (ValueError, FileNotFoundError) as exc:
+        parser.error(str(exc))
+
+    if not requests:
         parser.error("No URLs given - pass them positionally, or use --csv / --from-results")
+
+    requests, unmatched = mark_high(requests, high_urls)
+    if unmatched:
+        print(f"⚠ {len(unmatched)} --high URL(s) are not in the selection and were ignored:")
+        for u in unmatched:
+            print(f"    {u}")
 
     review_by_url: dict[str, dict] = {}
     if args.approvals:
-        urls, review_by_url = _apply_approvals(urls, Path(args.approvals))
-        if not urls:
+        requests, review_by_url = _apply_approvals(requests, Path(args.approvals))
+        if not requests:
             print("\nNo products remain after the approvals gate. Nothing to do.")
             return
 
-    estimate = len(urls) * SECONDS_PER_PRODUCT_ESTIMATE
-    print(f"{len(urls)} product(s) selected for video generation:")
-    for i, url in enumerate(urls, start=1):
-        print(f"  {i:>3}. {url}")
+    requests = sort_by_priority(requests)
+
+    estimate = len(requests) * SECONDS_PER_PRODUCT_ESTIMATE
+    print(f"{describe(requests)} selected for video generation:")
+    for i, req in enumerate(requests, start=1):
+        tag = "" if req.priority.label == "normal" else f"  [{req.priority.label}]"
+        print(f"  {i:>3}. {req.url}{tag}")
     print(f"\nEstimated: ~{_fmt_duration(estimate)} (~{_fmt_duration(SECONDS_PER_PRODUCT_ESTIMATE)} each)")
     print("Products missing upstream stages will run those first and take longer.")
 
@@ -381,6 +440,7 @@ async def main() -> None:
     results: list[ProductRunResult] = []
     start = time.perf_counter()
 
+    priority_by_url = {req.url: req.priority.label for req in requests}
     try:
         with ManifestWriter(out_path) as manifest:
             async with open_checkpointer(LANGGRAPH_CHECKPOINT_DB) as checkpointer:
@@ -394,13 +454,16 @@ async def main() -> None:
                         prefix=prefix,
                         run_label="video",
                         session_id=out_path.stem,
+                        priority=priority_by_url.get(url, "normal"),
                         theme_allowlist=review_by_url.get(url, {}).get("theme_allowlist"),
                         theme_overrides=review_by_url.get(url, {}).get("theme_overrides"),
                     )
 
-                for i, url in enumerate(urls, start=1):
-                    prefix = f"[{i}/{len(urls)}] "
-                    print(f"{prefix}{url}", flush=True)
+                for i, req in enumerate(requests, start=1):
+                    url = req.url
+                    prefix = f"[{i}/{len(requests)}] "
+                    tag = "" if req.priority.label == "normal" else f"  [{req.priority.label}]"
+                    print(f"{prefix}{url}{tag}", flush=True)
 
                     result = await run_one(url, prefix, args.fresh)
                     result = await _regenerate_empty_video(
@@ -440,7 +503,7 @@ async def main() -> None:
     finally:
         await get_gpu_manager().flush_if_idle()
 
-    _print_summary(results, len(urls), time.perf_counter() - start, out_path)
+    _print_summary(results, len(requests), time.perf_counter() - start, out_path)
 
 
 if __name__ == "__main__":
