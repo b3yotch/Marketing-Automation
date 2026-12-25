@@ -14,17 +14,21 @@ most modern product pages render key content (price, reviews) via JS.
 
 from __future__ import annotations
 
+import io
 import json
 import logging
 import re
 import time
-from urllib.parse import urlparse
+from pathlib import Path
+from urllib.parse import urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
+from PIL import Image, UnidentifiedImageError
 from playwright.async_api import async_playwright
 
 from app.core.config import settings
+from app.agents.image_generation.utils import slugify_url
 from app.agents.research_agent.schema import ScrapedProductData
 
 logger = logging.getLogger(__name__)
@@ -64,6 +68,262 @@ def _extract_json_ld_product(soup: BeautifulSoup) -> dict | None:
 def _extract_og_image(soup: BeautifulSoup) -> str | None:
     tag = soup.find("meta", property="og:image")
     return tag.get("content") if tag else None
+
+
+_SKIP_IMAGE_TOKENS = (
+    "logo",
+    "icon",
+    "sprite",
+    "badge",
+    "flag",
+    "payment",
+    "avatar",
+    "placeholder",
+    "tracking",
+    "pixel",
+    "spinner",
+    "loader",
+    "1x1",
+    "bat.bing.com",
+    "google-analytics",
+    "doubleclick",
+    "facebook.com/tr",
+    "/action/0",
+    "membershippdpbanner",
+)
+
+
+def _upgrade_cdn_image_url(url: str) -> list[str]:
+    """Return [full_res_candidate, original] when Cloudflare /cdn-cgi/image/ resizing is present."""
+    match = re.match(r"^(https?://[^/]+)/cdn-cgi/image/[^/]+/(.+)$", url)
+    if match:
+        full_res = f"{match.group(1)}/{match.group(2)}"
+        if full_res != url:
+            return [full_res, url]
+    return [url]
+
+
+def _variant_match_score(img_url: str, variant_slug: str, sku_tokens: list[str], color_tokens: list[str]) -> tuple[int, int]:
+    """Higher score = better match for the exact selected product variant.
+
+    Returns (match_tier, is_not_tiny_thumb):
+      3 = exact variant slug match (e.g. '1000013435909-black-black')
+      2 = numeric SKU match + variant color token match (e.g. '1000013435909' + 'black')
+      1 = numeric SKU match only
+      0 = unrelated DOM image
+    """
+    lower = img_url.lower()
+    is_not_tiny = 0 if re.search(r"[hw]=(?:[1-9]\d|1\d\d|2[0-4]\d)\b", lower) else 1
+
+    if variant_slug and variant_slug in lower:
+        return (3, is_not_tiny)
+    has_sku = any(tok in lower for tok in sku_tokens)
+    if has_sku and color_tokens:
+        # Match hyphen/underscore/slash-delimited color token so 'black' matches '-Black-BLACK-'
+        if any(re.search(rf"[-_/]{re.escape(c)}[-_/.]", lower) for c in color_tokens):
+            return (2, is_not_tiny)
+    if has_sku:
+        return (1, is_not_tiny)
+    return (0, is_not_tiny)
+
+
+def _best_src_from_srcset(srcset: str) -> str | None:
+    """Return the highest-resolution URL from an HTML srcset attribute."""
+    best_url: str | None = None
+    best_score = -1.0
+    for entry in srcset.split(","):
+        parts = entry.strip().split()
+        if not parts:
+            continue
+        url = parts[0]
+        score = 1.0
+        if len(parts) > 1:
+            descriptor = parts[1].lower()
+            if descriptor.endswith("w"):
+                try:
+                    score = float(descriptor[:-1])
+                except ValueError:
+                    pass
+            elif descriptor.endswith("x"):
+                try:
+                    score = float(descriptor[:-1]) * 1000.0
+                except ValueError:
+                    pass
+        if score > best_score:
+            best_score = score
+            best_url = url
+    return best_url
+
+
+def _is_likely_product_image_url(url: str) -> bool:
+    lower = url.lower()
+    if lower.startswith("data:") or lower.endswith((".svg", ".gif")):
+        return False
+    path_only = urlparse(lower).path
+    if path_only.endswith((".svg", ".gif")):
+        return False
+    return not any(tok in lower for tok in _SKIP_IMAGE_TOKENS)
+
+
+def _extract_img_tag_candidates(soup: BeautifulSoup) -> list[str]:
+    """Pull product-photo candidates from rendered <img> and <picture> tags."""
+    gallery_containers = soup.select(
+        "[class*='gallery'], [class*='product-image'], [class*='pdp'], "
+        "[id*='gallery'], [data-testid*='image'], main"
+    )
+    ordered_tags = []
+    seen_ids: set[int] = set()
+    for container in gallery_containers:
+        for tag in container.find_all(["img", "source"]):
+            if id(tag) not in seen_ids:
+                seen_ids.add(id(tag))
+                ordered_tags.append(tag)
+    for tag in soup.find_all(["img", "source"]):
+        if id(tag) not in seen_ids:
+            seen_ids.add(id(tag))
+            ordered_tags.append(tag)
+
+    candidates: list[str] = []
+    for tag in ordered_tags:
+        # Skip explicitly tiny icons/thumbnails when dimensions are declared.
+        for dim_attr in ("width", "height"):
+            raw_dim = tag.get(dim_attr)
+            if raw_dim is not None:
+                try:
+                    if int(re.sub(r"[^\d]", "", str(raw_dim)) or "0") in range(1, 150):
+                        raw_dim = "SKIP"
+                except ValueError:
+                    pass
+                if raw_dim == "SKIP":
+                    break
+        else:
+            src: str | None = None
+            srcset = tag.get("srcset") or tag.get("data-srcset")
+            if srcset:
+                src = _best_src_from_srcset(str(srcset))
+            if not src:
+                for attr in ("src", "data-src", "data-original", "data-lazy-src", "data-zoom-image"):
+                    val = tag.get(attr)
+                    if val and str(val).strip():
+                        src = str(val).strip()
+                        break
+            if src:
+                candidates.append(src)
+    return candidates
+
+
+def _extract_product_image_urls(
+    soup: BeautifulSoup, json_ld_product: dict | None, base_url: str
+) -> list[str]:
+    """Collect deduplicated product image URLs from JSON-LD, meta tags, and rendered <img>/<picture>."""
+    structured_urls: list[str] = []
+
+    if isinstance(json_ld_product, dict):
+        ld_img = json_ld_product.get("image")
+        if isinstance(ld_img, str):
+            structured_urls.append(ld_img)
+        elif isinstance(ld_img, list):
+            for item in ld_img:
+                if isinstance(item, str):
+                    structured_urls.append(item)
+                elif isinstance(item, dict) and isinstance(item.get("url"), str):
+                    structured_urls.append(item["url"])
+        elif isinstance(ld_img, dict) and isinstance(ld_img.get("url"), str):
+            structured_urls.append(ld_img["url"])
+
+    for attr, val in (("property", "og:image"), ("name", "twitter:image")):
+        tag = soup.find("meta", attrs={attr: val})
+        if tag and tag.get("content"):
+            structured_urls.append(str(tag["content"]))
+
+    dom_urls = _extract_img_tag_candidates(soup)
+
+    # Extract the exact variant slug (e.g. '1000013435909-black-black'),
+    # numeric product IDs (6+ digits), and trailing color tokens so we pick
+    # the SELECTED color variant rather than the first swatch (e.g. olive green).
+    path_segments = [p for p in urlparse(base_url).path.split("/") if p]
+    last_segment = path_segments[-1].lower() if path_segments else ""
+    sku_tokens = [tok for tok in re.findall(r"\d{6,}", last_segment)]
+    color_tokens = [
+        tok for tok in re.findall(r"[a-z]{3,}", last_segment)
+        if tok not in ("product", "item", "shop", "for", "men", "women")
+    ]
+    variant_slug = last_segment if sku_tokens and color_tokens else ""
+
+    def _dedupe(urls: list[str], seen: set[str]) -> list[str]:
+        out: list[str] = []
+        for candidate in urls:
+            candidate = candidate.strip()
+            if not candidate or not _is_likely_product_image_url(candidate):
+                continue
+            absolute = urljoin(base_url, candidate)
+            if absolute not in seen:
+                seen.add(absolute)
+                out.append(absolute)
+        return out
+
+    seen: set[str] = set()
+    primary = _dedupe(structured_urls, seen)
+    secondary = _dedupe(dom_urls, seen)
+
+    if sku_tokens:
+        # Stable sort preserves DOM order within the same match tier.
+        secondary.sort(
+            key=lambda u: _variant_match_score(u, variant_slug, sku_tokens, color_tokens),
+            reverse=True,
+        )
+
+    return primary + secondary
+
+
+def download_reference_image(image_urls: list[str], source_url: str) -> str | None:
+    """Download the first valid product photo for visual grounding and critic comparison.
+
+    Best-effort: returns None on any network/decode failure so scraping never
+    fails just because a CDN blocks hotlinking.
+    """
+    if not image_urls:
+        return None
+
+    out_dir = Path(settings.reference_image_dir) / slugify_url(source_url)
+    timeout_s = max(5.0, settings.scrape_timeout_ms / 1000)
+
+    for raw_img_url in image_urls[:5]:
+        for img_url in _upgrade_cdn_image_url(raw_img_url):
+            try:
+                resp = requests.get(
+                    img_url,
+                    timeout=timeout_s,
+                    headers={
+                        "User-Agent": settings.scrape_user_agent,
+                        "Accept": "image/avif,image/webp,image/png,image/jpeg,image/*;q=0.8",
+                        "Referer": source_url,
+                    },
+                )
+                resp.raise_for_status()
+                data = getattr(resp, "content", None)
+                if not data:
+                    continue
+                with Image.open(io.BytesIO(data)) as im:
+                    fmt = (im.format or "PNG").upper()
+                    im.load()
+                    if im.width < 100 or im.height < 100:
+                        continue
+                    ext = "jpg" if fmt == "JPEG" else fmt.lower()
+                    if ext not in ("jpg", "png", "webp"):
+                        out_path = out_dir / "ref.png"
+                        out_dir.mkdir(parents=True, exist_ok=True)
+                        im.convert("RGB").save(out_path, format="PNG")
+                    else:
+                        out_dir.mkdir(parents=True, exist_ok=True)
+                        out_path = out_dir / f"ref.{ext}"
+                        out_path.write_bytes(data)
+                return str(out_path)
+            except (requests.RequestException, UnidentifiedImageError, OSError) as exc:
+                logger.info("Reference image download failed for %s: %s", img_url, exc)
+                continue
+
+    return None
 
 
 def _extract_visible_text(soup: BeautifulSoup, max_chars: int) -> str:
@@ -285,6 +545,7 @@ def _shopify_json_to_scraped(url: str, product: dict) -> ScrapedProductData:
         url=url,
         raw_title=title or None,
         og_image=image_urls[0] if image_urls else None,
+        image_urls=image_urls,
         json_ld_product=json_ld,
         visible_text="\n".join(lines)[: settings.max_visible_text_chars],
         review_text="",
@@ -406,10 +667,12 @@ async def scrape_product_page(url: str) -> ScrapedProductData:
         await context.close()
         await browser.close()
 
+    image_urls = _extract_product_image_urls(soup, json_ld_product, url)
     scraped = ScrapedProductData(
         url=url,
         raw_title=raw_title,
-        og_image=_extract_og_image(soup),
+        og_image=_extract_og_image(soup) or (image_urls[0] if image_urls else None),
+        image_urls=image_urls,
         json_ld_product=json_ld_product,
         visible_text=_extract_visible_text(soup, settings.max_visible_text_chars),
         review_text=review_text,
@@ -420,6 +683,11 @@ async def scrape_product_page(url: str) -> ScrapedProductData:
         fallback = _fetch_shopify_product(url)
         if fallback is not None:
             logger.info("Using Shopify JSON fallback for %s", url)
+            if fallback.image_urls and not fallback.reference_image_path:
+                fallback.reference_image_path = download_reference_image(fallback.image_urls, url)
             return fallback
+
+    if scraped.image_urls:
+        scraped.reference_image_path = download_reference_image(scraped.image_urls, url)
 
     return scraped

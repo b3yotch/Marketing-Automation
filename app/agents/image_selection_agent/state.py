@@ -19,11 +19,15 @@ from typing import TypedDict
 
 from app.agents.image_generation.schema import ImageGenerationOutput  # Agent 4's output
 from app.agents.image_selection_agent.schema import ImageSelectionOutput, ThemeSelectionResult
+from app.agents.prompt_gen_agent.schema import PromptGenerationOutput
+from app.agents.research_agent.schema import ProductResearch
 
 
 class ImageSelectionState(TypedDict, total=False):
     # Input
     images: ImageGenerationOutput
+    research: ProductResearch | None
+    prompts: PromptGenerationOutput | None
 
     # Progress through theme_results (driven by images.theme_results length,
     # same convention as Agents 4/5 driving off their own upstream lists)

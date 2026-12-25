@@ -66,6 +66,8 @@ is not actually released the trace shows it.
 from __future__ import annotations
 
 import asyncio
+import heapq
+import itertools
 import logging
 import time
 from contextlib import asynccontextmanager
@@ -75,6 +77,7 @@ from typing import AsyncIterator, Awaitable, Callable, Literal
 import httpx
 
 from app.core.config import settings
+from app.core.priority import Priority
 
 log = logging.getLogger("gpu_manager")
 
@@ -218,6 +221,7 @@ class LeaseInfo:
     mem_before_mib: int | None = None
     mem_after_mib: int | None = None
     profile: str | None = None
+    priority: str | None = None
     affinity_streak: int = 0
 
     def meta(self) -> dict:
@@ -227,6 +231,7 @@ class LeaseInfo:
             "gpu_provider": self.provider,
             "gpu_profile": self.profile,
             "gpu_queue_wait_ms": self.wait_ms,
+            "gpu_priority": self.priority,
             "vram_provider_swapped": self.swapped,
             # "none" = first lease in this process (what is resident is unknown); a literal
             # None would be dropped by the trace metadata filter and lose that distinction.
@@ -242,6 +247,41 @@ class LeaseInfo:
         return out
 
 
+class _PriorityLock:
+    """Mutual exclusion that hands the lock to the highest-priority waiter (lower number
+    first), FIFO among equals. asyncio.Lock is plain FIFO; this is the same contract with
+    an ordering. Ownership passes DIRECTLY from release() to the chosen waiter - the lock
+    never becomes free in between, so a newcomer cannot barge past a queued stage."""
+
+    def __init__(self) -> None:
+        self._locked = False
+        self._waiters: list[tuple[int, int, asyncio.Future]] = []   # (priority, arrival, future)
+        self._arrivals = itertools.count()
+
+    async def acquire(self, priority: int = int(Priority.NORMAL)) -> None:
+        if not self._locked and not self._waiters:
+            self._locked = True
+            return
+        fut = asyncio.get_running_loop().create_future()
+        heapq.heappush(self._waiters, (int(priority), next(self._arrivals), fut))
+        try:
+            await fut
+        except asyncio.CancelledError:
+            if fut.done() and not fut.cancelled():
+                # release() had already handed us the lock when the cancel landed: we own it
+                # but will never use it, so pass it on instead of leaking it.
+                self.release()
+            raise   # (an unfulfilled waiter's future is cancelled with the task; release() skips it)
+
+    def release(self) -> None:
+        while self._waiters:
+            _, _, fut = heapq.heappop(self._waiters)
+            if not fut.done():
+                fut.set_result(None)   # stays locked: ownership moves to that waiter
+                return
+        self._locked = False
+
+
 @dataclass
 class _Waiter:
     """One task waiting for the GPU slot. `future` is resolved by the dispatcher
@@ -251,6 +291,7 @@ class _Waiter:
     provider: Provider
     seq: int
     future: asyncio.Future
+    priority: int = int(Priority.NORMAL)
     granted: bool = False
 
 
@@ -331,13 +372,19 @@ class GPUScheduler:
         if self._busy or not self._waiters:
             return None
 
+        # Priority is the primary ordering: the highest-priority waiting stage is
+        # served first, and only waiters at that same level compete on provider
+        # affinity / arrival order. No ageing - a batch is finite.
+        top_priority = min(w.priority for w in self._waiters)
+        candidates = [w for w in self._waiters if w.priority == top_priority]
+
         active = self._active_provider
         if active is None:
             # Nothing is known to be loaded: plain FIFO for the first lease.
-            return min(self._waiters, key=lambda w: w.seq)
+            return min(candidates, key=lambda w: w.seq)
 
-        same = [w for w in self._waiters if w.provider == active]
-        other = [w for w in self._waiters if w.provider != active]
+        same = [w for w in candidates if w.provider == active]
+        other = [w for w in candidates if w.provider != active]
 
         # Affinity first: while the loaded provider has work, keep the model warm.
         # The streak cap is the starvation guard for the other provider.
@@ -385,12 +432,13 @@ class GPUScheduler:
         self._busy = False
         self._dispatch()
 
-    async def _acquire(self, provider: Provider) -> None:
+    async def _acquire(self, provider: Provider, priority: int = int(Priority.NORMAL)) -> None:
         self._ensure_loop()
         waiter = _Waiter(
             provider=provider,
             seq=self._seq,
             future=asyncio.get_running_loop().create_future(),
+            priority=int(priority),
         )
         self._seq += 1
         self._waiters.append(waiter)
@@ -447,19 +495,31 @@ class GPUScheduler:
 
     @asynccontextmanager
     async def lease(
-        self, provider: Provider, *, stage: str | None = None, skip: bool = False
+        self,
+        provider: Provider,
+        *,
+        stage: str | None = None,
+        skip: bool = False,
+        priority: int = int(Priority.NORMAL),
     ) -> AsyncIterator[LeaseInfo]:
-        """Hold the GPU for one stage. `skip=True` (a checkpoint hit: nothing will run)
+        """Hold the GPU for one stage. When several stages are waiting, the dispatcher
+        serves the highest `priority` first (FIFO among equals, provider-affinity
+        ordering within a level). `skip=True` (a checkpoint hit: nothing will run)
         and `settings.gpu_manage_vram=False` both yield an inert lease: no slot, no
         eviction, empty `meta()`."""
-        info = LeaseInfo(provider=provider, stage=stage, profile=self.profile.name)
+        info = LeaseInfo(
+            provider=provider,
+            stage=stage,
+            profile=self.profile.name,
+            priority=Priority(int(priority)).label,
+        )
         if skip or not settings.gpu_manage_vram:
             yield info
             return
 
         info.managed = True
         waiting_since = time.monotonic()
-        await self._acquire(provider)
+        await self._acquire(provider, int(priority))
         try:
             info.wait_ms = int((time.monotonic() - waiting_since) * 1000)
             await self._switch_to(provider, info)

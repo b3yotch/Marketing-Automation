@@ -33,7 +33,8 @@ class ImageGenerationState(TypedDict, total=False):
 
     # Set once in start_node, for the whole run
     run_id: str
-    theme_image_counts: list[int]  # distribute_total(settings.total_images_per_product, len(prompt_sets))
+    total_images: int | None  # optional per-run override for settings.total_images_per_product
+    theme_image_counts: list[int]  # distribute_total(total_images, len(prompt_sets))
 
     # Per-attempt scratch state for the theme currently being generated.
     # "retries"/"error" match Agents 1-3's field names exactly (not

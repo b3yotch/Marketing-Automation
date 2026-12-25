@@ -83,7 +83,7 @@ async def fetch_market_context(research: ProductResearch) -> str:
     Returns "" if no Tavily key is configured, or if both searches fail -
     callers should treat this as optional grounding, never a required input.
     """
-    if not settings.tavily_api_key:
+    if not settings.enable_tavily_market_research or not settings.tavily_api_key:
         return ""
 
     client = AsyncTavilyClient(settings.tavily_api_key)

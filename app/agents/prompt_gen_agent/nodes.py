@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import re
 
 from app.core.config import settings
 from app.core.llm import LLMExtractionError, structured_chat_groq
@@ -8,14 +10,71 @@ from app.agents.creative_strategy_agent.schema import CreativeDirection
 from app.agents.prompt_gen_agent.prompts import SYSTEM_PROMPT, build_user_prompt
 from app.agents.prompt_gen_agent.schema import PromptGenerationOutput, ThemePromptSet
 from app.agents.prompt_gen_agent.state import PromptGenState
+from app.agents.research_agent.schema import ProductResearch
+
+logger = logging.getLogger(__name__)
 
 # ~200 words - rough proxy for the video text encoder's ~226-token ceiling,
 # catching an obviously oversized prompt before it silently truncates.
 MAX_VIDEO_BASE_PROMPT_CHARS = 1200
 
+# Keep negative additions minimal. Stuffing print/pattern/brand-mark words
+# into SDXL negative prompts for solid shirts triggered blank square/circle
+# chest-patch artifacts at generation time; solid garments are instead
+# described positively as "plain solid unprinted fabric".
+_SOLID_PATTERN_EXCLUSIONS = ("watermark", "text", "logo")
+_OVERAGGRESSIVE_SOLID_NEGATIVES = frozenset({"graphic print", "pattern", "brand mark"})
+
+
+def _clean_negative_prompt(negative_prompt: str, research: ProductResearch | None) -> str:
+    """Normalize negative prompts for SDXL CLIPTextEncode.
+
+    Strips leading 'no ' prefixes (which act as double negatives inside a
+    negative prompt), deduplicates case-insensitively, removes print-box
+    terms that trigger chest-patch artifacts on solid garments, and ensures
+    baseline clean-ad exclusions are present.
+    """
+    items: list[str] = []
+    seen: set[str] = set()
+
+    is_solid = False
+    if research is not None:
+        pattern_text = " ".join(
+            [
+                research.pattern or "",
+                research.specifications.get("design", ""),
+                research.title or "",
+            ]
+        ).lower()
+        is_solid = "solid" in pattern_text or "plain" in pattern_text
+
+    def add(raw: str) -> None:
+        cleaned = re.sub(r"^\s*no\s+", "", raw.strip(), flags=re.IGNORECASE).strip()
+        if not cleaned:
+            return
+        key = cleaned.lower()
+        if is_solid and key in _OVERAGGRESSIVE_SOLID_NEGATIVES:
+            return
+        if key not in seen:
+            seen.add(key)
+            items.append(cleaned)
+
+    for part in negative_prompt.split(","):
+        add(part)
+
+    if is_solid:
+        for term in _SOLID_PATTERN_EXCLUSIONS:
+            add(term)
+
+    return ", ".join(items)
+
 
 async def _generate_theme(
-    creative: CreativeDirection, theme_index: int, previous_error: str | None
+    creative: CreativeDirection,
+    theme_index: int,
+    previous_error: str | None,
+    research: ProductResearch | None = None,
+    semaphore: asyncio.Semaphore | None = None,
 ) -> tuple[ThemePromptSet | None, str | None, str | None]:
     """
     One theme, with the primary/fallback model chain. Returns
@@ -25,25 +84,49 @@ async def _generate_theme(
     failure (API error, rate limit, schema validation error) falls through
     to the fallback model immediately and does NOT consume a retry.
     """
-    user_prompt = build_user_prompt(creative, theme_index, previous_error=previous_error)
+    user_prompt = build_user_prompt(
+        creative, theme_index, research=research, previous_error=previous_error
+    )
 
     last_error = "No model was attempted"
-    for model in (settings.prompt_gen_primary_model, settings.prompt_gen_fallback_model):
+    models = (settings.prompt_gen_primary_model, settings.prompt_gen_fallback_model)
+    for idx, model in enumerate(models):
         try:
-            theme_set = await structured_chat_groq(
-                model=model,
-                system_prompt=SYSTEM_PROMPT,
-                user_prompt=user_prompt,
-                schema=ThemePromptSet,
-                temperature=settings.prompt_gen_temperature,
-            )
+            if semaphore is not None:
+                async with semaphore:
+                    theme_set = await structured_chat_groq(
+                        model=model,
+                        system_prompt=SYSTEM_PROMPT,
+                        user_prompt=user_prompt,
+                        schema=ThemePromptSet,
+                        temperature=settings.prompt_gen_temperature,
+                    )
+            else:
+                theme_set = await structured_chat_groq(
+                    model=model,
+                    system_prompt=SYSTEM_PROMPT,
+                    user_prompt=user_prompt,
+                    schema=ThemePromptSet,
+                    temperature=settings.prompt_gen_temperature,
+                )
         except LLMExtractionError as exc:
             last_error = str(exc)
+            if idx < len(models) - 1:
+                logger.warning(
+                    "Prompt gen theme %d failed on %s (%s); falling back to %s",
+                    theme_index + 1,
+                    model,
+                    exc,
+                    models[idx + 1],
+                )
             continue
 
         # Don't trust the model to echo this - it's a traceability key, and
         # we know the right value.
         theme_set.source_setting = creative.visual_themes[theme_index].setting
+        theme_set.image_prompt.negative_prompt = _clean_negative_prompt(
+            theme_set.image_prompt.negative_prompt, research
+        )
         return theme_set, model, None
 
     return None, None, last_error
@@ -52,25 +135,22 @@ async def _generate_theme(
 async def generate_node(state: PromptGenState) -> PromptGenState:
     """
     Generate prompts for every theme that doesn't have a valid result yet,
-    one call per theme, concurrently.
-
-    Why one call per theme instead of one call returning all themes: asked
-    for "exactly N entries" in a single response, the model repeatedly
-    returned fewer (a theme merged or dropped) - three attempts in a row,
-    so a systematic tendency rather than a fluke. With per-theme calls the
-    theme count is guaranteed by this loop, each response is a third the
-    size, and a retry only re-calls the themes that actually failed. Costs
-    N requests per product instead of 1, which is fine at this project's
-    scale (see config.py's note on Groq's request ceiling).
+    one call per theme, bounded to 2 concurrent calls to avoid bursting
+    Groq rate limits and triggering silent fallback to the smaller model.
     """
     creative = state["creative"]
+    research = state.get("research")
     theme_sets = dict(state.get("theme_sets", {}))
     theme_models = dict(state.get("theme_models", {}))
     feedback = state.get("theme_feedback", {})
 
     pending = [i for i in range(len(creative.visual_themes)) if i not in theme_sets]
+    sem = asyncio.Semaphore(2)
     results = await asyncio.gather(
-        *(_generate_theme(creative, i, feedback.get(i)) for i in pending)
+        *(
+            _generate_theme(creative, i, feedback.get(i), research=research, semaphore=sem)
+            for i in pending
+        )
     )
 
     provider_errors: dict[int, str] = {}

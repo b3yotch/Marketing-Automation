@@ -17,11 +17,38 @@ class ScrapedProductData(BaseModel):
     url: str
     raw_title: str | None = None
     og_image: str | None = None
+    image_urls: list[str] = Field(default_factory=list)
+    reference_image_path: str | None = None
     json_ld_product: dict | None = None
     visible_text: str = ""
     review_text: str = ""
     review_extraction_method: str = "static"  # "static" | "scroll" | "none" - which
     # strategy actually produced review_text, for observability across bulk runs
+
+
+class ProductVisualDescription(BaseModel):
+    """Objective visual attributes extracted from the product's actual photo."""
+
+    color: str | None = Field(
+        default=None,
+        description="Primary visible garment/product color(s) in plain words, e.g. 'black', 'rust orange', 'medium blue wash'.",
+    )
+    pattern: str | None = Field(
+        default=None,
+        description="Surface pattern/design, e.g. 'solid plain', 'striped', 'graphic print', 'checked', 'washed denim'.",
+    )
+    fit: str | None = Field(
+        default=None,
+        description="Visible fit/silhouette if apparel, e.g. 'straight fit', 'oversized', 'knee-length regular', 'slim fit'.",
+    )
+    visual_description: str = Field(
+        default="",
+        description=(
+            "1-2 objective sentences describing only what is visibly on the product itself: "
+            "exact color shade, garment type, cut/length, neckline/waistband, sleeves, pockets, "
+            "stitching/trim, presence or absence of prints/logos. Do not describe background or model."
+        ),
+    )
 
 
 class ProductResearch(BaseModel):
@@ -33,6 +60,35 @@ class ProductResearch(BaseModel):
     brand: str | None = Field(default=None, description="Brand or manufacturer name, if identifiable.")
     price: str | None = Field(default=None, description="Display price with currency symbol, e.g. '$49.99'. Null if not found.")
     currency: str | None = Field(default=None, description="ISO currency code if determinable, e.g. 'USD'.")
+
+    color: str | None = Field(
+        default=None,
+        description="Primary color of the exact selected variant sold on this page (never inferred from a stale URL slug).",
+    )
+    pattern: str | None = Field(
+        default=None,
+        description="Pattern/design style, e.g. 'solid', 'graphic print', 'striped', 'washed denim'.",
+    )
+    gender: str | None = Field(
+        default=None,
+        description="Target gender if specified (e.g. 'Men', 'Women', 'Unisex').",
+    )
+    fit: str | None = Field(
+        default=None,
+        description="Fit or silhouette if specified (e.g. 'Straight Fit', 'Oversized', 'Knee-Length').",
+    )
+    visual_description: str = Field(
+        default="",
+        description="Objective visual summary of the product itself (populated from the product photo when available).",
+    )
+    image_urls: list[str] = Field(
+        default_factory=list,
+        description="Product image URLs extracted from the page (populated deterministically by the scraper).",
+    )
+    reference_image_path: str | None = Field(
+        default=None,
+        description="Local path to the downloaded reference product photo (populated deterministically by the scraper).",
+    )
 
     features: list[str] = Field(
         default_factory=list,

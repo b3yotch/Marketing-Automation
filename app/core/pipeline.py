@@ -81,6 +81,7 @@ from app.agents.video_generation.graph import build_graph as build_video_generat
 from app.agents.image_generation.utils import slugify_url
 from app.core.checkpoint import clear_checkpoints, load_stage, save_stage
 from app.core.gpu_manager import get_gpu_manager
+from app.core.priority import parse_priority
 from app.core.langgraph_checkpoint import is_complete, run_checkpointed
 from observability import observability as obs
 
@@ -174,6 +175,7 @@ class ProductRunResult:
     selection_flags: list[str] = field(default_factory=list)
     videos_generated: int | None = None
     images_kept: int | None = None  # themes with a selected image (Agent 5) - observability only
+    priority: str = "normal"        # high | normal | low - queue order, set by the caller
 
     research: Any = None
     creative: Any = None
@@ -259,8 +261,11 @@ async def run_product(
     prefix: str = "",
     run_label: str = "batch",
     session_id: str | None = None,
+    priority: str = "normal",
     theme_allowlist: list[str] | None = None,
     theme_overrides: dict[str, str] | None = None,
+    num_themes: int | None = None,
+    total_images: int | None = None,
 ) -> ProductRunResult:
     """
     Runs stages 1..`stop_after` for one URL and returns what happened.
@@ -272,6 +277,9 @@ async def run_product(
     in Langfuse's UI/filters - it has no effect when tracing isn't
     configured. `session_id` groups the traces of one command invocation
     into a Langfuse session (the scripts pass the manifest's file stem).
+    `priority` ("high" / "normal" / "low") is recorded on the result and the
+    trace and orders this product's GPU stages against others waiting for the
+    GPU (see app/core/priority.py); it never changes what runs.
     `theme_allowlist` / `theme_overrides` carry observability/review.py's
     per-theme decisions into Agent 6 through the graph config: a setting
     absent from the allowlist is skipped (its image was rejected), and an
@@ -282,7 +290,20 @@ async def run_product(
     if stop_after not in STAGE_ORDER:
         raise ValueError(f"stop_after must be one of {STAGE_ORDER}, got {stop_after!r}")
 
-    result = ProductRunResult(url=url)
+    effective_themes = num_themes if num_themes is not None else settings.num_visual_themes
+    effective_images = total_images if total_images is not None else settings.total_images_per_product
+    if effective_themes is not None and effective_themes < 1:
+        raise ValueError(f"num_themes must be >= 1, got {effective_themes!r}")
+    if effective_images < 1:
+        raise ValueError(f"total_images must be >= 1, got {effective_images!r}")
+    if effective_themes is not None and effective_images < effective_themes:
+        raise ValueError(
+            f"total_images ({effective_images}) must be >= num_themes ({effective_themes}) "
+            "so every theme gets at least 1 image."
+        )
+
+    prio = parse_priority(priority, strict=False)
+    result = ProductRunResult(url=url, priority=prio.label)
     resume = not fresh
     t_start = time.perf_counter()
 
@@ -290,7 +311,9 @@ async def run_product(
     # reference it even if something fails before a single stage runs -
     # obs.start_trace() never raises (it catches internally), so this
     # assignment itself can't be the thing that fails.
-    trace = obs.start_trace(url, run_label, session_id=session_id, product=slugify_url(url))
+    trace = obs.start_trace(
+        url, run_label, session_id=session_id, product=slugify_url(url), priority=prio.label
+    )
     result.trace_id = obs.trace_id(trace)
     gpu = get_gpu_manager()  # one lease per GPU stage; checkpoint hits never take one
 
@@ -355,7 +378,7 @@ async def run_product(
                 # -- Stage 1b: extraction (Ollama; one lease for the whole
                 # validate -> bump_retry -> extract loop, so a retry never
                 # races another product for the model) --
-                async with gpu.lease("ollama", stage="research") as lease:
+                async with gpu.lease("ollama", stage="research", priority=prio) as lease:
                     obs.begin_stage(trace, "research")
                     obs.set_stage_meta(trace, "research", **lease.meta())
                     t = time.perf_counter()
@@ -405,7 +428,7 @@ async def run_product(
                     cached=True, error=guard.reason,
                 )
             else:
-                async with gpu.lease("ollama", stage="guardrails") as lease:
+                async with gpu.lease("ollama", stage="guardrails", priority=prio) as lease:
                     obs.begin_stage(trace, "guardrails")
                     obs.set_stage_meta(trace, "guardrails", **lease.meta())
                     t = time.perf_counter()
@@ -473,7 +496,9 @@ async def run_product(
                 obs.begin_stage(trace, "creative")
                 t = time.perf_counter()
                 try:
-                    c = await creative_strategy_graph.ainvoke({"research": research, "retries": 0})
+                    c = await creative_strategy_graph.ainvoke(
+                        {"research": research, "num_themes": effective_themes, "retries": 0}
+                    )
                 except Exception as exc:
                     return _fail(result, "creative", exc, t_start, trace)
                 result.elapsed["creative"] = time.perf_counter() - t
@@ -511,7 +536,9 @@ async def run_product(
                 obs.begin_stage(trace, "prompts")
                 t = time.perf_counter()
                 try:
-                    p = await prompt_gen_graph.ainvoke({"creative": creative, "retries": 0})
+                    p = await prompt_gen_graph.ainvoke(
+                        {"creative": creative, "research": research, "retries": 0}
+                    )
                 except Exception as exc:
                     return _fail(result, "prompts", exc, t_start, trace)
                 result.elapsed["prompts"] = time.perf_counter() - t
@@ -546,13 +573,16 @@ async def run_product(
             # A finished LangGraph thread is a pure checkpoint hit: run_checkpointed()
             # will not touch ComfyUI, so it must not take the GPU slot either.
             skip_gpu = await is_complete(image_graph, image_config, "images")
-            async with gpu.lease("comfyui", stage="images", skip=skip_gpu) as lease:
+            async with gpu.lease("comfyui", stage="images", skip=skip_gpu, priority=prio) as lease:
                 obs.begin_stage(trace, "images")
                 obs.set_stage_meta(trace, "images", **lease.meta())
                 t = time.perf_counter()
                 try:
                     img = await run_checkpointed(
-                        image_graph, image_config, {"prompts": prompts, "retries": 0}, "images"
+                        image_graph,
+                        image_config,
+                        {"prompts": prompts, "total_images": effective_images, "retries": 0},
+                        "images",
                     )
                 except Exception as exc:
                     return _fail(result, "images", exc, t_start, trace)
@@ -588,12 +618,19 @@ async def run_product(
                 log("  selection  ↺ checkpoint")
                 obs.log_stage(trace, "selection", ok=True, elapsed_seconds=0.0, cached=True)
             else:
-                async with gpu.lease("ollama", stage="selection") as lease:
+                async with gpu.lease("ollama", stage="selection", priority=prio) as lease:
                     obs.begin_stage(trace, "selection")
                     obs.set_stage_meta(trace, "selection", **lease.meta())
                     t = time.perf_counter()
                     try:
-                        s = await image_selection_graph.ainvoke({"images": images, "retries": 0})
+                        s = await image_selection_graph.ainvoke(
+                            {
+                                "images": images,
+                                "research": research,
+                                "prompts": prompts,
+                                "retries": 0,
+                            }
+                        )
                     except Exception as exc:
                         return _fail(result, "selection", exc, t_start, trace)
                     result.elapsed["selection"] = time.perf_counter() - t
@@ -637,7 +674,7 @@ async def run_product(
             }
 
             skip_gpu = await is_complete(video_graph, video_config, "videos")
-            async with gpu.lease("comfyui", stage="videos", skip=skip_gpu) as lease:
+            async with gpu.lease("comfyui", stage="videos", skip=skip_gpu, priority=prio) as lease:
                 obs.begin_stage(trace, "videos")
                 obs.set_stage_meta(trace, "videos", **lease.meta())
                 t = time.perf_counter()

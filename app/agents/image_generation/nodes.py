@@ -26,6 +26,7 @@ different vocabulary.
 from __future__ import annotations
 
 import random
+import re
 import time
 from pathlib import Path
 
@@ -75,13 +76,14 @@ def start_node(state: ImageGenerationState) -> dict:
     """
     _client.check_checkpoint(settings.comfyui_checkpoint)
     num_themes = len(state["prompts"].prompt_sets)
+    total_images = state.get("total_images") or settings.total_images_per_product
     return {
         "current_theme_index": 0,
         "completed_theme_results": [],
         "retries": 0,
         "error": None,
         "run_id": new_run_id(),
-        "theme_image_counts": distribute_total(settings.total_images_per_product, num_themes),
+        "theme_image_counts": distribute_total(total_images, num_themes),
     }
 
 
@@ -125,16 +127,49 @@ def _save_images_locally(
     return saved
 
 
+def _compose_positive_prompt(positive_prompt: str, style_notes: str) -> str:
+    """Append style_notes so SDXL hints aren't silently discarded."""
+    pos = positive_prompt.strip()
+    notes = style_notes.strip()
+    if not notes:
+        return pos
+    if notes.lower() in pos.lower():
+        return pos
+    if not pos:
+        return notes
+    sep = " " if pos.endswith((".", ",", ";")) else ". "
+    return f"{pos}{sep}{notes}"
+
+
+def _sanitize_negative_prompt(negative_prompt: str) -> str:
+    """Strip leading 'no ' prefixes that act as double negatives in CLIP."""
+    items: list[str] = []
+    seen: set[str] = set()
+    for part in negative_prompt.split(","):
+        cleaned = re.sub(r"^\s*no\s+", "", part.strip(), flags=re.IGNORECASE).strip()
+        if not cleaned:
+            continue
+        key = cleaned.lower()
+        if key not in seen:
+            seen.add(key)
+            items.append(cleaned)
+    return ", ".join(items)
+
+
 def generate_node(state: ImageGenerationState) -> dict:
     theme = _current_theme(state)
     theme_index = state.get("current_theme_index", 0)
     width, height = resolve_dimensions(theme.image_prompt.aspect_ratio)
     seed = state.get("current_seed") or random.randint(0, 2**32 - 1)
     batch_size = state["theme_image_counts"][theme_index]
+    positive_prompt = _compose_positive_prompt(
+        theme.image_prompt.positive_prompt, theme.image_prompt.style_notes
+    )
+    negative_prompt = _sanitize_negative_prompt(theme.image_prompt.negative_prompt)
 
     workflow = _client.build_image_workflow(
-        positive_prompt=theme.image_prompt.positive_prompt,
-        negative_prompt=theme.image_prompt.negative_prompt,
+        positive_prompt=positive_prompt,
+        negative_prompt=negative_prompt,
         width=width,
         height=height,
         seed=seed,
@@ -150,8 +185,8 @@ def generate_node(state: ImageGenerationState) -> dict:
         name="comfyui.image_batch",
         model=settings.comfyui_checkpoint,
         input={
-            "positive_prompt": theme.image_prompt.positive_prompt,
-            "negative_prompt": theme.image_prompt.negative_prompt,
+            "positive_prompt": positive_prompt,
+            "negative_prompt": negative_prompt,
         },
         model_parameters={
             "steps": steps,

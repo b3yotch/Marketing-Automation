@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import logging
+
 from app.core.config import settings
 from app.core.llm import LLMExtractionError, structured_chat_groq
 from app.agents.creative_strategy_agent.market_research import fetch_market_context
 from app.agents.creative_strategy_agent.prompts import SYSTEM_PROMPT, build_user_prompt
 from app.agents.creative_strategy_agent.schema import CreativeDirection
 from app.agents.creative_strategy_agent.state import CreativeStrategyState
+
+logger = logging.getLogger(__name__)
 
 
 async def generate_node(state: CreativeStrategyState) -> CreativeStrategyState:
@@ -38,10 +42,17 @@ async def generate_node(state: CreativeStrategyState) -> CreativeStrategyState:
         market_context = await fetch_market_context(research)
 
     previous_error = state.get("error")
-    user_prompt = build_user_prompt(research, market_context=market_context, previous_error=previous_error)
+    num_themes = state.get("num_themes")
+    user_prompt = build_user_prompt(
+        research,
+        market_context=market_context,
+        previous_error=previous_error,
+        num_themes=num_themes,
+    )
 
     last_error = "No model was attempted"
-    for model in (settings.groq_primary_model, settings.groq_fallback_model):
+    models = (settings.groq_primary_model, settings.groq_fallback_model)
+    for idx, model in enumerate(models):
         try:
             creative = await structured_chat_groq(
                 model=model,
@@ -51,6 +62,8 @@ async def generate_node(state: CreativeStrategyState) -> CreativeStrategyState:
                 temperature=settings.groq_temperature,
             )
             creative.source_url = research.source_url
+            if num_themes is not None and len(creative.visual_themes) > num_themes:
+                creative.visual_themes = creative.visual_themes[:num_themes]
             return {
                 **state,
                 "creative": creative,
@@ -60,6 +73,13 @@ async def generate_node(state: CreativeStrategyState) -> CreativeStrategyState:
             }
         except LLMExtractionError as exc:
             last_error = str(exc)
+            if idx < len(models) - 1:
+                logger.warning(
+                    "Creative strategy failed on %s (%s); falling back to %s",
+                    model,
+                    exc,
+                    models[idx + 1],
+                )
             continue
 
     return {
@@ -71,7 +91,7 @@ async def generate_node(state: CreativeStrategyState) -> CreativeStrategyState:
     }
 
 
-def _missing_fields(creative: CreativeDirection | None) -> list[str]:
+def _missing_fields(creative: CreativeDirection | None, num_themes: int | None = None) -> list[str]:
     if creative is None:
         return ["hooks", "captions"]
     missing = []
@@ -79,11 +99,13 @@ def _missing_fields(creative: CreativeDirection | None) -> list[str]:
         missing.append("hooks")
     if not creative.captions:
         missing.append("captions")
+    if num_themes is not None and len(creative.visual_themes) < num_themes:
+        missing.append(f"visual_themes (expected {num_themes}, got {len(creative.visual_themes)})")
     return missing
 
 
 def _is_valid(state: CreativeStrategyState) -> bool:
-    return not _missing_fields(state.get("creative"))
+    return not _missing_fields(state.get("creative"), state.get("num_themes"))
 
 
 def validate_node(state: CreativeStrategyState) -> CreativeStrategyState:
@@ -99,7 +121,7 @@ def validate_node(state: CreativeStrategyState) -> CreativeStrategyState:
     if _is_valid(state):
         return {**state, "error": None}
 
-    missing = _missing_fields(state.get("creative"))
+    missing = _missing_fields(state.get("creative"), state.get("num_themes"))
     if state.get("creative") is None:
         reason = state.get("error") or "Model call failed on both primary and fallback"
     else:

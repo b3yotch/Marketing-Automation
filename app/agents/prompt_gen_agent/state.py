@@ -4,6 +4,7 @@ from typing import TypedDict
 
 from app.agents.creative_strategy_agent.schema import CreativeDirection
 from app.agents.prompt_gen_agent.schema import PromptGenerationOutput, ThemePromptSet
+from app.agents.research_agent.schema import ProductResearch
 
 
 class PromptGenState(TypedDict, total=False):
@@ -11,9 +12,10 @@ class PromptGenState(TypedDict, total=False):
     State threaded through the prompt generation subgraph. `total=False`
     because most fields only exist after their producing node has run.
 
-    No `scraped`-equivalent field here (same reasoning as
-    CreativeStrategyState) - this agent's input is already a validated
-    CreativeDirection object from Agent 2, not something that needs fetching.
+    Carries `research` alongside `creative` so prompt generation stays
+    grounded in the exact locked product attributes (color, pattern, gender,
+    fit, visual_description) instead of guessing from scene palettes or the
+    source URL slug.
 
     Themes are generated one call each, keyed by their index into
     creative.visual_themes - so a retry only re-calls the themes that
@@ -21,6 +23,7 @@ class PromptGenState(TypedDict, total=False):
     """
 
     creative: CreativeDirection
+    research: ProductResearch | None
 
     theme_sets: dict[int, ThemePromptSet]  # valid, validated results so far
     theme_models: dict[int, str]  # which model (primary/fallback) produced each - for observability

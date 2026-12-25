@@ -17,6 +17,7 @@ class CreativeStrategyState(TypedDict, total=False):
     """
 
     research: ProductResearch
+    num_themes: int | None
 
     # Fetched once by generate_node on its first call and cached here, so a
     # retry loop (bump_retry -> generate) doesn't re-run the Tavily searches
