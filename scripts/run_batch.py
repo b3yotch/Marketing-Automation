@@ -65,6 +65,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from observability import observability as obs  # noqa: E402
+from app.agents.image_generation.utils import distribute_total  # noqa: E402
 from app.core.config import settings  # noqa: E402
 from app.core.gpu_manager import get_gpu_manager  # noqa: E402
 from app.core.manifest import (  # noqa: E402
@@ -81,6 +82,63 @@ from app.core.pipeline import (  # noqa: E402
     open_checkpointer,
     run_product,
 )
+
+
+def _prompt_positive_int(prompt: str, default: int | None) -> int | None:
+    """Ask the user for a positive integer, allowing Enter for default."""
+    while True:
+        raw = input(prompt).strip()
+        if not raw:
+            return default
+        try:
+            value = int(raw)
+        except ValueError:
+            print("Please enter a whole number >= 1 (or press Enter for default).")
+            continue
+        if value < 1:
+            print("Please enter a whole number >= 1.")
+            continue
+        return value
+
+
+def _resolve_themes_and_images(
+    cli_themes: int | None,
+    cli_images: int | None,
+    stop_after: str,
+    *,
+    interactive: bool,
+) -> tuple[int | None, int]:
+    """Resolve theme/image counts from CLI flags, interactive prompt, or defaults."""
+    ask_themes = STAGE_ORDER.index(stop_after) >= STAGE_ORDER.index("creative")
+    ask_images = STAGE_ORDER.index(stop_after) >= STAGE_ORDER.index("images")
+
+    num_themes = cli_themes if cli_themes is not None else settings.num_visual_themes
+    total_images = cli_images if cli_images is not None else settings.total_images_per_product
+
+    if interactive:
+        if cli_themes is None and ask_themes:
+            default_label = str(num_themes) if num_themes is not None else "2-3 auto"
+            num_themes = _prompt_positive_int(
+                f"How many visual themes per product? [Enter for {default_label}]: ",
+                num_themes,
+            )
+        if cli_images is None and ask_images:
+            entered = _prompt_positive_int(
+                f"How many total images per product? [Enter for {total_images}]: ",
+                total_images,
+            )
+            total_images = entered if entered is not None else total_images
+
+    if num_themes is not None and num_themes < 1:
+        raise ValueError(f"--themes must be >= 1, got {num_themes}")
+    if total_images < 1:
+        raise ValueError(f"--images must be >= 1, got {total_images}")
+    if ask_images and num_themes is not None and total_images < num_themes:
+        raise ValueError(
+            f"--images ({total_images}) must be >= --themes ({num_themes}) "
+            "so every theme gets at least 1 image."
+        )
+    return num_themes, total_images
 
 
 def _fmt_duration(seconds: float) -> str:
@@ -183,6 +241,18 @@ async def main() -> None:
         "Only affects URLs that are already in the batch.",
     )
     parser.add_argument(
+        "--themes",
+        type=int,
+        default=None,
+        help="Exact number of visual themes per product (prompts interactively if omitted on a terminal)",
+    )
+    parser.add_argument(
+        "--images",
+        type=int,
+        default=None,
+        help=f"Total images per product split evenly across themes (default: {settings.total_images_per_product}; prompts interactively if omitted on a terminal)",
+    )
+    parser.add_argument(
         "--concurrency",
         type=int,
         default=settings.max_concurrent_products,
@@ -213,12 +283,28 @@ async def main() -> None:
             print(f"    {u}", file=sys.stderr)
     requests = sort_by_priority(requests)
 
+    try:
+        num_themes, total_images = _resolve_themes_and_images(
+            args.themes,
+            args.images,
+            args.stop_after,
+            interactive=sys.stdin.isatty(),
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
+
     out_path = Path(args.out) if args.out else default_manifest_path(PROJECT_ROOT, "batch")
 
     print(
         f"{describe(requests)} to process, through stage '{args.stop_after}' "
         f"({concurrency} in flight)."
     )
+    if STAGE_ORDER.index(args.stop_after) >= STAGE_ORDER.index("images"):
+        if num_themes is not None:
+            split = distribute_total(total_images, num_themes)
+            print(f"Image split: {total_images} images across {num_themes} theme(s) -> {split}")
+        else:
+            print(f"Image budget: {total_images} images/product split evenly across generated themes (2-3 auto)")
     print(obs.startup_check())
     print(f"Manifest: {out_path}\n")
 
@@ -244,6 +330,8 @@ async def main() -> None:
                 run_label="batch",
                 session_id=out_path.stem,
                 priority=req.priority.label,
+                num_themes=num_themes,
+                total_images=total_images,
             )
 
             # Manifest writes are locked internally, so concurrent completions

@@ -91,13 +91,32 @@ async def select_node(state: ImageSelectionState) -> dict:
     # No longer a hard API ceiling now that this runs locally via Ollama -
     # kept as a soft cap for latency/focus (see config.py's comment).
     valid_images = valid_images[: settings.image_selection_max_images_per_call]
-    image_paths = [img.local_path for img in valid_images]
+    candidate_paths = [img.local_path for img in valid_images]
+
+    research = state.get("research")
+    ref_path = research.reference_image_path if research else None
+    has_reference = bool(ref_path and _is_valid_image(ref_path))
+    image_paths = [ref_path, *candidate_paths] if has_reference and ref_path else candidate_paths
+
+    positive_prompt: str | None = None
+    prompts = state.get("prompts")
+    if prompts is not None:
+        for pset in prompts.prompt_sets:
+            if pset.source_setting == theme.source_setting:
+                positive_prompt = pset.image_prompt.positive_prompt
+                break
 
     try:
         critique = await structured_chat_vision(
             model=settings.image_selection_model,
             system_prompt=CRITIC_SYSTEM_PROMPT,
-            user_prompt=build_user_prompt(theme.source_setting, len(image_paths)),
+            user_prompt=build_user_prompt(
+                theme.source_setting,
+                len(candidate_paths),
+                research=research,
+                has_reference_image=has_reference,
+                positive_prompt=positive_prompt,
+            ),
             image_paths=image_paths,
             schema=ImageCritiqueResponse,
             temperature=settings.image_selection_temperature,
@@ -123,7 +142,14 @@ async def select_node(state: ImageSelectionState) -> dict:
         )
         return _advance(state, result)
 
+    candidate_scores = critique.candidate_scores
     best_index = critique.best_index
+    # Guard against a small vision model accidentally scoring the prepended
+    # reference image as entry 0 alongside the candidates.
+    if has_reference and len(candidate_scores) == len(valid_images) + 1:
+        candidate_scores = candidate_scores[1:]
+        best_index = best_index - 1
+
     if best_index < 0 or best_index >= len(valid_images):
         best_index = 0  # malformed index from the model - don't propagate it
 
@@ -132,8 +158,8 @@ async def select_node(state: ImageSelectionState) -> dict:
     # above since the model could in principle return fewer score entries
     # than images shown, and the two lists aren't guaranteed the same
     # length just because best_index is valid against one of them.
-    if 0 <= best_index < len(critique.candidate_scores):
-        best_score = critique.candidate_scores[best_index].score
+    if 0 <= best_index < len(candidate_scores):
+        best_score = candidate_scores[best_index].score
     else:
         best_score = 0  # model returned fewer/misaligned scores than images shown - treat as unscored
     status = (
@@ -145,7 +171,7 @@ async def select_node(state: ImageSelectionState) -> dict:
     result = ThemeSelectionResult(
         source_setting=theme.source_setting,
         selected_local_path=valid_images[best_index].local_path,
-        candidate_scores=critique.candidate_scores,
+        candidate_scores=candidate_scores,
         rationale=critique.rationale,
         status=status,
         retries_used=state.get("retries", 0),

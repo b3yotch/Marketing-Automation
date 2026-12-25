@@ -1,9 +1,16 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 from app.core.config import settings
-from app.core.llm import LLMExtractionError, structured_chat
-from app.agents.research_agent.prompts import SYSTEM_PROMPT, build_user_prompt
-from app.agents.research_agent.schema import ProductResearch
+from app.core.llm import LLMExtractionError, structured_chat, structured_chat_vision
+from app.agents.research_agent.prompts import (
+    SYSTEM_PROMPT,
+    VISION_SYSTEM_PROMPT,
+    build_user_prompt,
+    build_vision_user_prompt,
+)
+from app.agents.research_agent.schema import ProductResearch, ProductVisualDescription
 from app.agents.research_agent.scraper import scrape_product_page
 from app.agents.research_agent.state import ResearchState
 
@@ -16,6 +23,40 @@ async def scrape_node(state: ResearchState) -> ResearchState:
         return {**state, "error": f"Scrape failed: {exc}"}
 
     return {**state, "scraped": scraped, "error": None}
+
+
+async def _enrich_with_product_photo(research: ProductResearch) -> None:
+    """Best-effort vision pass over the downloaded product photo.
+
+    Populates objective visual attributes (color, pattern, fit,
+    visual_description) from the actual image so stale URL slugs and missing
+    text specs cannot corrupt downstream prompts or image selection.
+    """
+    ref_path = research.reference_image_path
+    if not ref_path or not Path(ref_path).is_file():
+        return
+
+    try:
+        visual = await structured_chat_vision(
+            model=settings.ollama_research_model,
+            system_prompt=VISION_SYSTEM_PROMPT,
+            user_prompt=build_vision_user_prompt(research.title, research.color),
+            image_paths=[ref_path],
+            schema=ProductVisualDescription,
+            temperature=0.1,
+            num_predict=512,
+        )
+    except Exception:  # noqa: BLE001 - best-effort enrichment; keep text extraction
+        return
+
+    if visual.color and visual.color.strip():
+        research.color = visual.color.strip()
+    if visual.pattern and visual.pattern.strip():
+        research.pattern = visual.pattern.strip()
+    if visual.fit and visual.fit.strip() and not research.fit:
+        research.fit = visual.fit.strip()
+    if visual.visual_description and visual.visual_description.strip():
+        research.visual_description = visual.visual_description.strip()
 
 
 async def extract_node(state: ResearchState) -> ResearchState:
@@ -45,6 +86,12 @@ async def extract_node(state: ResearchState) -> ResearchState:
             schema=ProductResearch,
         )
         research.source_url = scraped.url
+        research.image_urls = list(scraped.image_urls or ([scraped.og_image] if scraped.og_image else []))
+        research.reference_image_path = scraped.reference_image_path
+        if not research.gender and research.specifications.get("gender"):
+            research.gender = research.specifications["gender"]
+        if research.reference_image_path:
+            await _enrich_with_product_photo(research)
         return {**state, "research": research, "error": None}
     except LLMExtractionError as exc:
         return {**state, "research": None, "error": str(exc)}

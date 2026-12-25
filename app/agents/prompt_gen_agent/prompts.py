@@ -15,57 +15,97 @@ of the code, not something the model has to get right.
 from __future__ import annotations
 
 from app.agents.creative_strategy_agent.schema import CreativeDirection
+from app.agents.research_agent.schema import ProductResearch
 
 SYSTEM_PROMPT = """You are a prompt engineer for AI image and video generation \
-models (Stable Diffusion/Flux-family image models, and an image-to-video model \
-run via ComfyUI). You are given ONE visual theme from a product's creative \
-direction, plus the hooks and captions already decided by a separate creative \
-strategy step. Your job is ONLY to translate that theme into concrete, \
-generation-ready prompts. You do not invent new creative direction, new hooks, \
-or new captions - you select from what's given and describe the visuals in the \
-vocabulary these generation models respond well to.
+models (Stable Diffusion XL image models, and an image-to-video model run via \
+ComfyUI). You are given the LOCKED product specification and ONE visual theme \
+from a product's creative direction, plus the hooks and captions already \
+decided by a separate creative strategy step. Your job is ONLY to translate \
+that theme into concrete, generation-ready prompts that depict the EXACT \
+product accurately. You do not invent new creative direction, new hooks, new \
+captions, or alternate product colors/patterns.
 
 Produce:
 - source_setting: the theme's setting, copied verbatim.
-- An image prompt: a dense natural-language description of subject, setting, \
-lighting, composition, and style, plus a negative prompt only if something \
-specific is worth excluding, plus an aspect ratio that fits the composition.
-- A video prompt: the same visual description, written densely and verbosely \
-(this video model was trained on long, detailed captions - do not compress \
-it), plus explicit camera/subject motion in concrete cinematography terms \
-(e.g. "slow dolly-in", "static camera, product rotates on turntable", \
-"handheld pan left to right") - never vague terms like "dynamic" or \
-"exciting". This is an IMAGE-TO-VIDEO model: a specific already-generated \
-image will be the starting frame, so the visual description should describe \
-what that starting frame already shows, not invent a different scene. Do \
-not mention duration, frame rate, or resolution - those are fixed by the \
-video model itself, not something you choose.
+- An image prompt:
+  - positive_prompt: concise (roughly 40-65 words so SDXL's CLIP encoder \
+keeps high attention on the product), starting immediately with the exact \
+subject gender, garment/product type, LOCKED color, pattern, and fit from the \
+product specification (for solid items write "plain solid unprinted" fabric \
+with a clean smooth surface), then the setting, lighting, composition, and \
+style. Always show apparel worn naturally on a human model (never floating, \
+draped awkwardly, sitting alone on a desk, or standing on top of furniture/benches). \
+The theme's `color_palette` applies ONLY to the background, lighting, and \
+props - NEVER apply scene palette colors, trims, stripes, or accents to the \
+product itself. Do NOT include mirrors, neon signs, readable signs, street \
+murals, or brand names inside positive_prompt. Avoid physically contradictory \
+descriptions (e.g. "wearing the tee draped over his arm").
+  - negative_prompt: short comma-separated unwanted elements ONLY — NEVER \
+prefix items with "no " (write `watermark, text, logo, blur`, NOT `no text, no blur`). \
+Keep it concise (e.g. `watermark, text, logo, blur, distortion`); do NOT stuff \
+garment-print phrases like `graphic print, pattern, brand mark` into the \
+negative prompt because SDXL can compensate by rendering blank square/box \
+patches on plain shirts. Exclude opposite gender/garment types only when \
+relevant (e.g. `women, skirt`).
+  - aspect_ratio: fits the composition ('1:1', '4:5', '9:16', '16:9', etc.).
+- A video prompt: the same accurate product and visual description, written \
+densely and verbosely (this video model was trained on long, detailed \
+captions - do not compress it), plus explicit camera/subject motion in \
+concrete cinematography terms (e.g. "slow dolly-in", "static camera, product \
+rotates on turntable", "handheld pan left to right") - never vague terms like \
+"dynamic" or "exciting". This is an IMAGE-TO-VIDEO model: a specific \
+already-generated image will be the starting frame, so describe what that \
+starting frame already shows. Do not mention duration, frame rate, or \
+resolution.
 - A short list of hooks and captions, copied VERBATIM from the ones given, \
 that pair well with this specific visual - never write new ones.
 
 Do not describe any text, words, logos, or typography appearing inside the \
 generated image or video - these models render legible text unreliably, and \
-any text overlay is composited separately downstream. Describe only the \
-visual scene itself."""
+any text overlay is composited separately downstream."""
+
+
+def _format_product_spec(research: ProductResearch | None) -> str:
+    if research is None:
+        return "PRODUCT SPECIFICATION: (not provided)\n\n"
+
+    lines = ["PRODUCT SPECIFICATION (LOCKED - DO NOT ALTER COLOR, GENDER, PATTERN, OR FIT):"]
+    lines.append(f"  Title: {research.title}")
+    gender = research.gender or research.specifications.get("gender")
+    if gender:
+        lines.append(f"  Gender: {gender}")
+    if research.color:
+        lines.append(f"  Color (LOCKED): {research.color}")
+    if research.pattern:
+        lines.append(f"  Pattern/Design (LOCKED): {research.pattern}")
+    if research.fit:
+        lines.append(f"  Fit/Silhouette: {research.fit}")
+    if research.visual_description:
+        lines.append(f"  Visual description (from product photo): {research.visual_description}")
+    if research.features:
+        lines.append(f"  Features: {', '.join(research.features)}")
+    if research.specifications:
+        spec_str = ", ".join(f"{k}: {v}" for k, v in research.specifications.items() if k != "manufacturer")
+        if spec_str:
+            lines.append(f"  Specifications: {spec_str}")
+    return "\n".join(lines) + "\n\n"
 
 
 def build_user_prompt(
     creative: CreativeDirection,
     theme_index: int,
     *,
+    research: ProductResearch | None = None,
     previous_error: str | None = None,
 ) -> str:
     """
     Build the user-turn prompt for ONE visual theme of a CreativeDirection.
 
-    The other themes' settings are listed (briefly) so the model can pick
-    hooks/captions that fit THIS theme rather than defaulting to the same
-    first few every time - it is told not to describe them.
-
-    On a retry, `previous_error` carries the specific validation failure
-    reason back in, so the model can correct course instead of reproducing
-    the same gap. It's only passed for a theme whose output was produced but
-    failed validation - a provider failure has nothing useful to feed back.
+    Deliberately does NOT include `creative.source_url` because ecommerce URL
+    slugs frequently contain stale base colors (e.g. 'Beige' on a 'Black'
+    variant SKU), which caused the prompt generator to hallucinate the wrong
+    product color. Product grounding comes exclusively from `research`.
     """
     theme = creative.visual_themes[theme_index]
     total = len(creative.visual_themes)
@@ -85,12 +125,10 @@ def build_user_prompt(
     captions_block = "\n".join(f"- {c}" for c in creative.captions) or "(none provided)"
     focal = ", ".join(theme.focal_elements) or "(none specified)"
 
-    prompt = f"""Product source: {creative.source_url}
-
-Visual theme to translate into generation prompts (theme {theme_index + 1} of {total}):
+    prompt = f"""{_format_product_spec(research)}Visual theme to translate into generation prompts (theme {theme_index + 1} of {total}):
   Setting: {theme.setting}
   Mood: {theme.mood}
-  Color palette: {theme.color_palette}
+  Scene color palette (background/lighting/props ONLY — do NOT recolor the product): {theme.color_palette}
   Focal elements: {focal}
 
 {others_block}Available hooks (select from these VERBATIM for suggested_hooks - do not invent new ones):

@@ -46,7 +46,16 @@ Produce:
 - 2-4 audience angles: concrete segments (not vague demographic buckets),
   each with the specific angle/message that would land for that segment.
 - 2-3 visual themes: concrete enough that a photographer or image-generation
-  prompt could act on them without more clarification.
+  prompt could act on them without more clarification. Keep `color_palette`
+  strictly for the SCENE (background, lighting, props) - NEVER recolor the
+  product itself or assign accent stripes/trims/prints that contradict the
+  product research. Do not describe contradictory garment states (e.g.
+  "wearing the tee draped over his arm"). Prefer clean, natural-light settings
+  that keep the garment crisp and readable; AVOID mirrors/reflections, neon
+  signs, readable shop signage, text-heavy street murals, and heavy graffiti
+  walls (these reliably break local SDXL image generation and distract from
+  the product). Also avoid extreme colored lighting (e.g. intense blue or
+  orange washes) that bleeds into clothing color.
 - 3-5 captions, each under 150 characters.
 """
 
@@ -56,6 +65,7 @@ def build_user_prompt(
     *,
     market_context: str = "",
     previous_error: str | None = None,
+    num_themes: int | None = None,
 ) -> str:
     """
     Serialize a ProductResearch object (plus optional market context) into
@@ -77,6 +87,16 @@ def build_user_prompt(
         lines.append(f"brand: {research.brand}")
     if research.price:
         lines.append(f"price: {research.price}")
+    if research.gender:
+        lines.append(f"gender: {research.gender}")
+    if research.color:
+        lines.append(f"product_color (LOCKED): {research.color}")
+    if research.pattern:
+        lines.append(f"product_pattern (LOCKED): {research.pattern}")
+    if research.fit:
+        lines.append(f"product_fit: {research.fit}")
+    if research.visual_description:
+        lines.append(f"visual_description (from product photo): {research.visual_description}")
     if research.features:
         lines.append(f"features: {research.features}")
     if research.specifications:
@@ -95,6 +115,10 @@ def build_user_prompt(
     if market_context:
         lines.append("")
         lines.append(f"Live market research (use for grounding/freshness, do not copy phrasing):\n{market_context}")
+
+    if num_themes is not None:
+        lines.append("")
+        lines.append(f"IMPORTANT: Produce EXACTLY {num_themes} visual_themes.")
 
     if previous_error:
         lines.append("")

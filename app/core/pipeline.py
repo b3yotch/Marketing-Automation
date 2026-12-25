@@ -264,6 +264,8 @@ async def run_product(
     priority: str = "normal",
     theme_allowlist: list[str] | None = None,
     theme_overrides: dict[str, str] | None = None,
+    num_themes: int | None = None,
+    total_images: int | None = None,
 ) -> ProductRunResult:
     """
     Runs stages 1..`stop_after` for one URL and returns what happened.
@@ -287,6 +289,18 @@ async def run_product(
     """
     if stop_after not in STAGE_ORDER:
         raise ValueError(f"stop_after must be one of {STAGE_ORDER}, got {stop_after!r}")
+
+    effective_themes = num_themes if num_themes is not None else settings.num_visual_themes
+    effective_images = total_images if total_images is not None else settings.total_images_per_product
+    if effective_themes is not None and effective_themes < 1:
+        raise ValueError(f"num_themes must be >= 1, got {effective_themes!r}")
+    if effective_images < 1:
+        raise ValueError(f"total_images must be >= 1, got {effective_images!r}")
+    if effective_themes is not None and effective_images < effective_themes:
+        raise ValueError(
+            f"total_images ({effective_images}) must be >= num_themes ({effective_themes}) "
+            "so every theme gets at least 1 image."
+        )
 
     prio = parse_priority(priority, strict=False)
     result = ProductRunResult(url=url, priority=prio.label)
@@ -482,7 +496,9 @@ async def run_product(
                 obs.begin_stage(trace, "creative")
                 t = time.perf_counter()
                 try:
-                    c = await creative_strategy_graph.ainvoke({"research": research, "retries": 0})
+                    c = await creative_strategy_graph.ainvoke(
+                        {"research": research, "num_themes": effective_themes, "retries": 0}
+                    )
                 except Exception as exc:
                     return _fail(result, "creative", exc, t_start, trace)
                 result.elapsed["creative"] = time.perf_counter() - t
@@ -520,7 +536,9 @@ async def run_product(
                 obs.begin_stage(trace, "prompts")
                 t = time.perf_counter()
                 try:
-                    p = await prompt_gen_graph.ainvoke({"creative": creative, "retries": 0})
+                    p = await prompt_gen_graph.ainvoke(
+                        {"creative": creative, "research": research, "retries": 0}
+                    )
                 except Exception as exc:
                     return _fail(result, "prompts", exc, t_start, trace)
                 result.elapsed["prompts"] = time.perf_counter() - t
@@ -561,7 +579,10 @@ async def run_product(
                 t = time.perf_counter()
                 try:
                     img = await run_checkpointed(
-                        image_graph, image_config, {"prompts": prompts, "retries": 0}, "images"
+                        image_graph,
+                        image_config,
+                        {"prompts": prompts, "total_images": effective_images, "retries": 0},
+                        "images",
                     )
                 except Exception as exc:
                     return _fail(result, "images", exc, t_start, trace)
@@ -602,7 +623,14 @@ async def run_product(
                     obs.set_stage_meta(trace, "selection", **lease.meta())
                     t = time.perf_counter()
                     try:
-                        s = await image_selection_graph.ainvoke({"images": images, "retries": 0})
+                        s = await image_selection_graph.ainvoke(
+                            {
+                                "images": images,
+                                "research": research,
+                                "prompts": prompts,
+                                "retries": 0,
+                            }
+                        )
                     except Exception as exc:
                         return _fail(result, "selection", exc, t_start, trace)
                     result.elapsed["selection"] = time.perf_counter() - t

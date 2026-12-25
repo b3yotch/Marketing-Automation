@@ -31,6 +31,11 @@ class Settings(BaseSettings):
     prompt_gen_temperature: float = 0.6
 
     tavily_api_key: str = ""
+    # Off by default: Tavily marketing/competitor searches add copy tweaks
+    # but rarely improve SDXL product photography (and often push noisy props
+    # like neon signs/graffiti). Set ENABLE_TAVILY_MARKET_RESEARCH=true in
+    # .env to re-enable for ad-copy-heavy runs.
+    enable_tavily_market_research: bool = False
 
     # Scraper
     scrape_timeout_ms: int = 30000
@@ -43,6 +48,7 @@ class Settings(BaseSettings):
     max_review_text_chars: int = 8000
     min_review_text_chars: int = 200
     review_wait_timeout_ms: int = 4000
+    reference_image_dir: str = "outputs/reference_images"
 
     # GPU / VRAM management (app/core/gpu_manager.py). One card is shared by Ollama
     # (Agents 1, guardrails, 5) and ComfyUI (Agents 4, 6); on a 6GB card each one's
@@ -77,7 +83,7 @@ class Settings(BaseSettings):
     comfyui_server: str = "http://127.0.0.1:8188"
     comfyui_checkpoint: str = "juggernautXL_ragnarok.safetensors"
     comfyui_steps: int = 20
-    comfyui_cfg: float = 7.0
+    comfyui_cfg: float = 5.0
     comfyui_sampler: str = "dpmpp_2m_sde"
     comfyui_scheduler: str = "karras"
     comfyui_batch_size: int = 5
@@ -92,6 +98,7 @@ class Settings(BaseSettings):
     # that is too tight costs the whole attempt rather than just wasting a result.
     comfyui_image_timeout_base_seconds: float = 60.0
     comfyui_image_timeout_per_image_seconds: float = 90.0
+    num_visual_themes: int | None = None
     total_images_per_product: int = 5
     image_output_dir: str = "outputs/generated_images"
     max_image_gen_retries: int = 2
@@ -207,7 +214,7 @@ class Settings(BaseSettings):
     # Below this score, the pick is still made (Agent 5 needs one image per
     # theme regardless) but flagged "selected_below_threshold" rather than
     # "selected" - see image_selection_agent/schema.py.
-    image_selection_score_threshold: int = 55
+    image_selection_score_threshold: int = 65
     max_image_selection_retries: int = 2
     # No longer a hard API ceiling (Groq's 5-images-per-request cap doesn't
     # apply locally) - kept as a soft cap for latency/focus: a small local
