@@ -1,0 +1,534 @@
+AI PRODUCT CREATIVE GENERATION WORKFLOW — ARCHITECTURE & PROJECT KNOWLEDGE
+===========================================================================
+
+This document holds the full technical architecture, design rationale,
+configuration notes, observability schema, file map, and known gaps shifted
+out of README.md. For setup and everyday usage commands, see README.md.
+For deep per-agent debugging narratives, see the markdown file inside each
+agent directory (Product_research.md, Creative_strategy.md,
+Prompt_generation.md, Image_generation.md, Image_selection.md,
+Video_generation.md) and observability/observability.md.
+
+
+1. PIPELINE OVERVIEW
+--------------------
+
+[URL]
+  --> Agent 1: Product Research (Playwright scrape + Ollama extraction + optional vision enrichment)
+  --> Guardrails (gate, not an agent: page validity + Llama Guard 3)
+  --> Agent 2: Creative Strategy (Groq LLM + optional Tavily market context)
+  --> Agent 3: Prompt Generation (Groq LLM, locked product specs -> image/video prompts)
+  --> Agent 4: Image Generation (ComfyUI SDXL txt2img, core nodes)
+  --> Agent 5: Image Selection / Critic (local Ollama vision model, reference-aware)
+  --> [Human-in-the-loop review via scripts/review.py]
+  --> Agent 6: Video Generation (ComfyUI NimVideo/cogvideox-2b-img2vid)
+
+History of numbering:
+- Video generation was originally planned inside a combined Agent 4
+  ("Image/Video Generation"), then split into its own agent once built.
+- It temporarily claimed number 5 (which Agent 4's docstring had reserved
+  for a critic) because video was built before the critic.
+- Once Image Selection was built, the pipeline was renumbered to match graph
+  position: Image Selection = Agent 5, Video Generation = Agent 6.
+- A video-quality critic (judging Agent 6's finished videos) remains deferred
+  (see Known Gaps below).
+
+Cross-cutting layers:
+- Guardrail gate between Agents 1 and 2 blocks invalid/unsafe products before
+  any Groq or GPU cost is spent.
+- Langfuse observability tracks traces, sessions, stages, LLM/tool calls, and
+  ComfyUI GPU usage/waste metrics (no tokens exist for local diffusion models).
+- GPU/VRAM manager (app/core/gpu_manager.py) serializes access to the single
+  RTX 3050 (6 GB VRAM), evicting Ollama/ComfyUI weights on provider switches
+  under the "laptop_6gb" profile and using provider-affinity + priority
+  scheduling.
+
+Repository convention:
+- Each agent is a self-contained LangGraph subgraph under app/agents/<name>/
+  (schema.py, prompts.py, state.py, nodes.py, graph.py), sharing common
+  infrastructure in app/core/.
+- Exceptions: Agent 4 has no prompts.py (pure API call); Agent 5 has no
+  ComfyUI client (pure vision LLM judgment); Agent 6 owns
+  video_comfyui_client.py (subclassing Agent 4's ComfyUIClient).
+
+
+2. AGENT 1: PRODUCT RESEARCH (app/agents/research_agent/)
+---------------------------------------------------------
+
+Graph:
+  scrape --> extract --> validate --+--> END (valid, or retries exhausted)
+               ^                    |
+               |                    v
+               +------ bump_retry <-+ (invalid, retries remain)
+
+Note: In pipeline.py, scrape_node runs OUTSIDE the GPU lease (CPU/network I/O)
+so multiple products can scrape concurrently, while research_extraction_graph
+runs inside the Ollama GPU lease.
+
+1. scrape (scraper.py, deterministic, no LLM):
+   - Renders the page with Playwright (headless Chromium, --disable-http2 and
+     --disable-blink-features=AutomationControlled).
+   - Navigation tries strategies ["domcontentloaded", "commit"], each capped
+     by nav_attempt_timeout_ms inside the overall scrape_timeout_ms budget
+     (avoiding slow networkidle hangs on pages with persistent analytics).
+   - Extracts:
+     * schema.org Product JSON-LD (including @graph nesting)
+     * Product image URLs from JSON-LD, og:image, twitter:image, and rendered
+       <img>/<picture> tags (supporting srcset, src, data-src, data-original,
+       data-lazy-src, data-zoom-image). Filters out SVGs, GIFs, icons, logos,
+       sprites, tiny dimensions (<150px), tracking beacons (e.g. bat.bing.com,
+       google-analytics, doubleclick, facebook.com/tr), and PDP banners.
+     * Prioritizes exact selected variant URLs using _variant_match_score():
+         tier 3: exact variant slug match (e.g. 1000013435909-black-black)
+         tier 2: numeric SKU + color token match
+         tier 1: numeric SKU match only
+         tier 0: other DOM images
+       Within each tier, prefers non-thumbnail URLs over swatch sizes.
+     * Downloads the first valid product photo via download_reference_image()
+       to outputs/reference_images/<slug>/ref.<ext> (best-effort, Pillow
+       verified). Strips Cloudflare /cdn-cgi/image/.../ resizing first and
+       falls back to the original URL if needed.
+     * Cleaned visible text (scripts/styles/nav/footer/svg/noscript stripped).
+     * Review text via heuristic selectors, escalating to a 6-step scroll pass
+       only when review text is short and JSON-LD doesn't prove reviewCount==0.
+   - Shopify fallback: if the rendered page looks like a bot challenge or has
+     <200 chars of visible text, falls back to /products/<handle>.json.
+     (Reference-image download happens once in scrape_product_page() for
+     whichever path succeeded, keeping _fetch_shopify_product() pure.)
+
+2. extract (nodes.py + llm.py):
+   - Uses qwen3.5:4b via Ollama. Does NOT use native format=schema because of
+     qwen3.5 stacking bugs in Ollama (thinking burns budget or format ignored).
+     Instead: think=False, filled-shape example JSON in prompt, tolerant
+     brace-matching JSON extraction.
+   - Explicitly extracts color, pattern, gender, fit, and warns never to trust
+     stale color words in the URL slug over page text/structured data/SKU.
+   - Sets image_urls and reference_image_path deterministically from scraped.
+   - If reference_image_path exists on disk, runs a best-effort vision pass
+     (_enrich_with_product_photo via structured_chat_vision) to fill/override
+     color, pattern, fit, and visual_description from the actual product photo.
+
+3. validate / bump_retry:
+   - Low bar: non-empty title. Retries up to max_extraction_retries (default 2).
+
+Schema notes (schema.py):
+- ProductResearch includes backwards-compatible defaults for color, pattern,
+  gender, fit, visual_description, image_urls, and reference_image_path so
+  older research.json checkpoints still load cleanly.
+
+
+3. GUARDRAILS GATE (app/agents/research_agent/guardrails.py)
+------------------------------------------------------------
+
+Not an agent or graph node: run_product() calls check_guardrails(research)
+between Stage 1 and Stage 2.
+
+Verdicts:
+- invalid_page: empty title, extraction_confidence <
+  min_valid_extraction_confidence (0.4), or neither features nor specs found.
+  Llama Guard is skipped.
+- unsafe: local Llama Guard 3 (llama-guard3:1b via Ollama) returned "unsafe"
+  with MLCommons category codes (S1-S13). Native output parsed directly.
+- guard_error: Ollama unreachable or unparseable reply. Fails closed (blocks
+  the product) and is deliberately NOT checkpointed so the next run retries.
+
+Behavior:
+- Not in STAGE_ORDER (--stop-after research skips it).
+- Valid verdicts are checkpointed in guardrails.json.
+- Blocked products have status="blocked", stage_reached="research", and are
+  reported separately from failures; never offered for review or video.
+
+
+4. AGENT 2: CREATIVE STRATEGY (app/agents/creative_strategy_agent/)
+-------------------------------------------------------------------
+
+Graph:
+  generate --> validate --+--> END (valid, or retries exhausted)
+      ^                   |
+      |                   v
+      +---- bump_retry <--+ (invalid, retries remain)
+
+- Primary model: openai/gpt-oss-120b (selected via 3-way comparison).
+- Fallback model: openai/gpt-oss-20b (replaced deprecated llama-3.3-70b-versatile).
+  Logs a warning when falling back.
+- Required fields (no default): hooks and captions (min_length=1), so omitted
+  fields raise ValidationError/LLMExtractionError and trigger model fallback.
+- messaging_notes and ungrounded_claims_flagged are prompted as a required pair.
+- Receives locked visual fields from ProductResearch (gender, product_color,
+  product_pattern, product_fit, visual_description).
+- Visual theme rules:
+  * color_palette is strictly for SCENE (background, lighting, props) — never
+    recolors the product or invents prints/stripes/trims.
+  * Avoids contradictory garment states ("wearing tee draped over his arm").
+  * Bans SDXL-breaking props: mirrors/reflections, neon signs, readable shop
+    signage, text-heavy street murals, heavy graffiti walls, and extreme
+    colored lighting washes.
+- Supports optional exact num_themes: prompt asks for EXACTLY N visual_themes,
+  generate_node trims extras, validate_node retries if fewer than N returned.
+- Market research (market_research.py):
+  * Runs concurrent Tavily trend (topic="news") and competitor
+    (search_depth="advanced") searches, best-effort, cached in state per invoke.
+  * Disabled by default (enable_tavily_market_research=False) because news/
+    competitor results added little visual photography value and tended to
+    push noisy props (graffiti/neon). Set ENABLE_TAVILY_MARKET_RESEARCH=true
+    in .env to re-enable for ad-copy-focused runs.
+
+
+5. AGENT 3: PROMPT GENERATION (app/agents/prompt_gen_agent/)
+------------------------------------------------------------
+
+Graph:
+  generate --> validate --+--> END (valid, or retries exhausted)
+      ^                   |
+      |                   v
+      +---- bump_retry <--+ (invalid, retries remain)
+
+- One LLM call per visual theme (avoids silently dropping/merging themes),
+  bounded by asyncio.Semaphore(2) to reduce Groq rate-limit bursts that force
+  fallback to the smaller model. Logs a warning on fallback.
+- Primary: openai/gpt-oss-120b; fallback: openai/gpt-oss-20b.
+- Receives ProductResearch alongside CreativeDirection:
+  * Injects a PRODUCT SPECIFICATION (LOCKED) block (title, gender, color,
+    pattern, fit, visual_description, features, specs).
+  * Deliberately omits creative.source_url so stale ecommerce URL slugs (e.g.
+    "Beige" in a "Black" variant URL) cannot leak into prompts.
+- Image prompt rules (tuned for SDXL):
+  * positive_prompt kept concise (~40-65 words) with exact garment details
+    front-loaded so SDXL's 77-token CLIP chunk prioritizes the product.
+  * Positive phrasing for solid garments ("plain solid unprinted fabric").
+  * Apparel must be worn naturally on a human model (no "jeans on a desk" or
+    "standing on a park bench").
+  * No brand names, mirrors, neon signs, readable signs, or street murals.
+  * negative_prompt cleaned deterministically by _clean_negative_prompt():
+    strips leading "no " prefixes (double negatives in CLIP), deduplicates,
+    removes chest-patch-inducing terms ("graphic print", "pattern",
+    "brand mark") for solid garments, and ensures baseline "watermark, text,
+    logo" exclusions.
+- Video prompt rules (for NimVideo/cogvideox-2b-img2vid):
+  * Dense, verbose scene description + concrete cinematography motion terms.
+  * No duration/fps/resolution fields (deterministic config in Agent 6).
+  * MAX_VIDEO_BASE_PROMPT_CHARS = 1200 sanity check; exact 226-token T5
+    fitting happens in Agent 6 (prompt_budget.py).
+- suggested_hooks and suggested_captions copy verbatim from Agent 2.
+
+
+6. AGENT 4: IMAGE GENERATION (app/agents/image_generation/)
+-----------------------------------------------------------
+
+Graph (with optional LangGraph checkpointer for mid-loop resume):
+  start --> generate --> validate --+--> [more themes?] --+--> advance_theme --> generate
+               ^                    |                     |
+               |                    v                     +--> finalize --> END
+               +----- bump_retry <--+ (invalid, retries remain)
+                                    +--> advance_theme (retries exhausted)
+
+- Hardware/backend: local ComfyUI at http://127.0.0.1:8188 (RTX 3050 6 GB VRAM),
+  checkpoint juggernautXL_ragnarok.safetensors, core nodes only:
+  CheckpointLoaderSimple, CLIPTextEncode (x2), EmptyLatentImage, KSampler,
+  VAEDecode, SaveImage (plain txt2img; denoise=1.0).
+- Default sampler: dpmpp_2m_sde, scheduler karras, 20 steps, CFG 5.0 (lowered
+  from 7.0 to reduce over-baked artifacts and chest patches).
+- Theme image count split: start_node calls distribute_total(total_images,
+  num_themes), e.g. 5 images across 2 themes -> [3, 2], 5 across 3 -> [2, 2, 1].
+  Honors optional per-run total_images override.
+- Prompt forwarding fixes (nodes.py):
+  * _compose_positive_prompt() appends style_notes (previously dropped).
+  * _sanitize_negative_prompt() strips "no " prefixes right before queuing
+    (also protects resumed legacy checkpoints).
+- Aspect ratio mapping (aspect_ratio.py): ~1 MP SDXL buckets rounded to 64
+  (1:1 -> 1024x1024, 4:5 -> 896x1152, 16:9 -> 1344x768, 9:16 -> 768x1344, etc.).
+- Retries draw a fresh random seed; timeout sized to batch:
+  max(180s, 60s + 90s * batch_size). Timed-out jobs are cancelled via targeted
+  /interrupt (running) or /queue delete (pending) before raising.
+- Saved to outputs/generated_images/<slug>/<run_id>/theme_<n>/<filename>.
+
+
+7. AGENT 5: IMAGE SELECTION / CRITIC (app/agents/image_selection_agent/)
+------------------------------------------------------------------------
+
+Graph:
+  start --> select --+--> [more themes?] --> select
+                     +--> finalize --> END
+
+- Local Ollama vision model (qwen3.5:4b) — switched from Groq vision after
+  OTPM rate limits and strict server-side json_validate_failed rejections.
+- Deterministic pre-filter: PIL.Image.verify() drops corrupt/unreadable files.
+- Product- and reference-aware evaluation:
+  * Prepends verified research.reference_image_path as Image 1 when available.
+  * Passes locked product spec (title, gender, color, pattern, fit,
+    visual_description) plus target positive_prompt.
+  * Rubric prioritizes product fidelity first (wrong color, wrong gender, wrong
+    garment type/cut, invented logos/prints, floating/broken objects -> < 40).
+  * Guards against off-by-one scoring if the vision model accidentally scores
+    the prepended reference image alongside candidates.
+- Always produces a pick per theme; picks below image_selection_score_threshold
+  (65) are flagged status="selected_below_threshold".
+- Uses flat JSON checkpoint (selection.json).
+
+
+8. AGENT 6: VIDEO GENERATION (app/agents/video_generation/)
+-----------------------------------------------------------
+
+Graph (with optional LangGraph checkpointer for mid-loop resume):
+  Same two-loop shape as Agent 4; one video per approved theme, no batching.
+
+- Backend: NimVideo/cogvideox-2b-img2vid via custom node
+  kijai/ComfyUI-CogVideoXWrapper (API-format workflow JSON at
+  workflows/cogvideox-2b-img2vid-workflow-API.json).
+- Consumes Agent 3 (video_prompt) AND Agent 5 (selected_local_path), plus
+  optional HITL review config (theme_allowlist / theme_overrides).
+- Fits combined scene + motion prompt to CogVideoX's 226-token T5 window
+  (prompt_budget.py) using ComfyUI's T5 tokenizer (or 700-char fallback).
+- Default runtime: 41 frames (4n+1 rule for temporal VAE, ~5.1s at 8fps),
+  20 steps, CFG 6.0, CogVideoXDDIM, timeout 4500s, max_video_gen_retries=0.
+- video_comfyui_client.py subclasses Agent 4's ComfyUIClient; failed /history
+  polls are retried because ComfyUI blocks HTTP while sampling.
+- Saved to outputs/generated_videos/<slug>/<run_id>/theme_<n>/.
+
+
+9. GPU/VRAM MANAGEMENT, PRIORITY & CONCURRENCY
+----------------------------------------------
+
+- app/core/gpu_manager.py coordinates a single GPU lease across concurrent
+  in-flight products (default max_concurrent_products=3):
+  * "laptop_6gb" profile: serializes GPU stages and evicts the previous
+    provider's resident models (Ollama <-> ComfyUI) on provider switch, with
+    a settle pause (gpu_evict_settle_seconds=2.0).
+  * "co_resident" profile: serializes GPU access without eviction.
+  * gpu_manage_vram=False disables the layer.
+  * Provider-affinity scheduling serves waiting stages of the currently loaded
+    provider together, capped by gpu_max_affinity_streak=5 to avoid starvation.
+- app/core/priority.py orders queued products: high > normal > low (FIFO
+  within each tier) via CSV `priority` column or repeatable `--high`.
+- Scraping (Playwright) and cloud calls (Groq/Tavily) run outside GPU leases.
+
+
+10. CHECKPOINTING
+-----------------
+
+Two mechanisms, matched to stage cost:
+- Flat JSON (app/core/checkpoint.py) at outputs/checkpoints/<slug>/<stage>.json:
+  research, guardrails (excluding guard_error), creative, prompts, selection.
+- LangGraph AsyncSqliteSaver (app/core/langgraph_checkpoint.py) at
+  outputs/checkpoints/langgraph_checkpoints.db (WAL mode, busy_timeout=5000):
+  images (Agent 4) and videos (Agent 6), supporting mid-loop resume.
+  Uses explicit ALLOWED_MSGPACK_MODULES allow-list in pipeline.py.
+- Keyed by slugify_url(url). Use --fresh to recompute everything from scratch.
+
+
+11. BULK PROCESSING & HUMAN-IN-THE-LOOP REVIEW
+----------------------------------------------
+
+Split into two commands because video generation accounts for ~75% of wall
+clock (~15 min for 2 videos, ~28 min for 3 videos on the target RTX 3050):
+- scripts/run_batch.py: Agents 1-5, always stops before video. Supports
+  --themes, --images (prompts interactively on a TTY when omitted; validates
+  images >= themes), --stop-after, --fresh, --high, --concurrency, --out.
+  Writes per-row-flushed CSV manifest (outputs/batch_results_<ts>.csv).
+- scripts/review.py: Per-theme HITL review of Agent 5 picks (y approve,
+  n replace from candidates, s skip theme, a approve rest, v view image).
+  Auto-opens below-threshold picks; writes outputs/approvals_<ts>.csv; attaches
+  human_approval score to Langfuse trace.
+- scripts/generate_videos.py: Runs Agent 6 on selected subset (--from-results
+  + --approvals, or explicit --rows / --csv / URL). Reuses checkpoints.
+  Retried once if a product finishes with zero videos (see tests).
+
+Failure isolation: run_product() never raises past a stage boundary; each row
+reports status = "ok" | "failed" | "blocked".
+
+
+12. OBSERVABILITY (LANGFUSE)
+----------------------------
+
+Module: observability/observability.py (Langfuse Python SDK v5, OTel-based).
+Requires self-hosted Langfuse >= 4.59.0 (docker-compose.langfuse.yml uses :4
+six-container stack) or Langfuse Cloud. Optional and best-effort.
+
+Hierarchy:
+- One trace per product per command (grouped into session = manifest file stem;
+  tagged "batch" or "video"; product slug + priority in metadata).
+- One span per stage (research_scrape, research, guardrails, creative, prompts,
+  images, selection, videos), recording cached=true and memory samples.
+- Child observations: LLM calls (generations), Tavily calls (tool spans), and
+  ComfyUI jobs (comfyui.image_batch, comfyui.video, comfyui.abandoned_job).
+- Ctrl-C flushes in-flight traces with status "interrupted".
+
+ComfyUI usage_details (integer keys):
+  gpu_ms, queue_wait_ms, wait_ms, save_ms, wall_ms, images_requested,
+  images_produced, videos_requested, videos_produced, frames, sampler_steps,
+  energy_mwh, total (=gpu_ms).
+
+Per-job metadata: outcome (success, timeout, comfy_error, queue_error,
+no_output, upload_error, workflow_config_error, connection_error, save_error,
+count_mismatch, exception), throughput (sec_per_image, images_per_min,
+megapixels_per_s, sec_per_step, sec_per_frame, frames_per_min, warm),
+nvidia-smi telemetry (util, power, clock, temp, VRAM, throttle reasons),
+ComfyUI queue/system_stats context, and video workflow facts.
+
+Trace scores: gpu_s:<stage>, gpu_wasted_s:<stage>, waste_pct:<stage>,
+jobs_timed_out:<stage>, jobs_failed:<stage>, retries:<stage>,
+gpu_duty_pct:<stage>, energy_wh:<stage>, gpu_throttled_pct:<stage>,
+images_requested, images_produced, videos_requested, videos_produced,
+images_kept, selection_surplus, gpu_s_per_kept_image, human_approval.
+
+Abandoned jobs: timed-out jobs are cancelled in ComfyUI and later reconciled
+against /history via comfyui.abandoned_job so wasted GPU time is counted.
+
+Historical benchmarks (RTX 3050 6 GB):
+- Cold full 6-stage run (loafers): research 55.7s, creative 5.8s, prompts 5.0s,
+  images 472.9s, selection 26.4s, videos 1963.9s (~42 min total).
+- Split sweater run (research cached): guardrails 13.1s, creative 9.7s,
+  prompts 38.0s, images 207.2s (5 images), selection 35.1s (~5m 4s batch);
+  videos 922.7s (2 approved themes, 0 retries, ~15m 23s).
+- 3-video jeans pass: ~1662s (~27m 42s).
+
+
+13. CONFIGURATION REFERENCE (app/core/config.py)
+------------------------------------------------
+
+Setting                                    Default                              Notes
+ollama_host                                http://localhost:11434               Local Ollama endpoint
+ollama_research_model                      qwen3.5:4b                           Extraction + vision enrichment
+ollama_num_ctx / ollama_num_predict        16384 / 2048                         Must fit scraped text + schema example
+llama_guard_model                          llama-guard3:1b                      Guardrail safety classifier
+min_valid_extraction_confidence            0.4                                  Below -> invalid_page
+groq_primary_model / groq_fallback_model   openai/gpt-oss-120b / gpt-oss-20b    Agent 2 chain (temp 0.7)
+prompt_gen_primary_model / fallback        openai/gpt-oss-120b / gpt-oss-20b    Agent 3 chain (temp 0.6)
+tavily_api_key                             ""                                   Optional search key
+enable_tavily_market_research              False                                Off by default for image-focused runs
+scrape_timeout_ms / nav_attempt_timeout_ms 30000 / 10000                        Playwright navigation budget
+max_visible_text_chars / max_review_text   20000 / 8000                         Prompt truncation caps
+min_review_text_chars / review_wait_ms     200 / 4000                           Review scroll escalation threshold
+reference_image_dir                        outputs/reference_images             Downloaded product photos
+gpu_manage_vram / gpu_profile              True / laptop_6gb                    Or co_resident
+gpu_evict_timeout_seconds / settle_seconds 15.0 / 2.0                           VRAM unload timing
+gpu_max_affinity_streak                    5                                    Starvation guard
+max_concurrent_products                    3                                    Default --concurrency
+max_{extraction,creative,prompt_gen}_retries  2                                 Agent 1-3 retry limits
+comfyui_server                             http://127.0.0.1:8188                Local ComfyUI server
+comfyui_checkpoint                         juggernautXL_ragnarok.safetensors    Agent 4 SDXL checkpoint
+comfyui_steps / cfg / sampler / scheduler  20 / 5.0 / dpmpp_2m_sde / karras     CFG tuned down from 7.0 to 5.0
+num_visual_themes                          None                                 Optional exact theme count (auto 2-3)
+total_images_per_product                   5                                    Split evenly across themes
+comfyui_generation_timeout_seconds         180.0                                Image timeout floor
+comfyui_image_timeout_base / per_image     60.0 / 90.0                          max(180, 60 + 90 * batch_size)
+max_image_gen_retries                      2                                    Agent 4 retry budget
+comfyui_video_workflow_json                workflows/cogvideox-2b-img2vid-workflow-API.json
+comfyui_video_max_prompt_tokens            226                                  T5-XXL hard cap
+comfyui_video_max_prompt_chars_fallback    700                                  Used if T5 tokenizer missing
+comfyui_video_num_frames / steps / cfg     41 / 20 / 6.0                        4n+1 frames (~5.1s @ 8fps)
+comfyui_video_generation_timeout_seconds   4500.0                               Measured ceiling
+max_video_gen_retries                      0                                    Cost decision on 6 GB VRAM
+image_selection_model                      qwen3.5:4b                           Local Ollama vision critic
+image_selection_max_tokens / temperature   1024 / 0.2
+image_selection_score_threshold            65                                   Raised from 55; below flagged
+max_image_selection_retries                2
+image_selection_max_images_per_call        5                                    Soft cap for latency/focus
+
+
+14. FILE MAP
+------------
+
+app/core/config.py                 Env-driven Settings for all agents
+app/core/llm.py                    Ollama text/vision + Groq structured chat helpers
+app/core/checkpoint.py             Flat JSON stage checkpointing (stages 1, 2, 3, 5 + guardrails)
+app/core/langgraph_checkpoint.py   LangGraph AsyncSqliteSaver resume helper (stages 4, 6)
+app/core/gpu_manager.py            GPU lease, provider-affinity scheduler, VRAM eviction
+app/core/priority.py               Product priority parsing and sorting
+app/core/manifest.py               Per-row-flushed CSV manifest writer/reader
+app/core/pipeline.py               Shared run_product() orchestrator & msgpack allow-list
+
+app/agents/research_agent/         schema, scraper, prompts, state, nodes, graph, guardrails
+app/agents/creative_strategy_agent/ schema, market_research, prompts, state, nodes, graph
+app/agents/prompt_gen_agent/       schema, prompts, state, nodes, graph
+app/agents/image_generation/       schema, state, nodes, graph, comfyui_client, aspect_ratio, utils
+app/agents/image_selection_agent/  schema, prompts, state, nodes, graph
+app/agents/video_generation/       schema, state, nodes, graph, video_comfyui_client, prompt_budget
+
+scripts/run_batch.py               Bulk/single-URL runner (Agents 1-5, --themes/--images)
+scripts/review.py                  HITL per-theme image review and approvals CSV writer
+scripts/generate_videos.py         Agent 6 runner for selected/approved subsets
+main.py                            Standalone Agent 1 CLI runner
+
+observability/observability.py     Langfuse v5 tracing & ComfyUI GPU telemetry
+observability/review.py            Review decision helpers & Langfuse scoring
+observability/docker-compose.langfuse.yml + langfuse.env
+observability/observability.md     Full observability design doc
+
+tests/                             Unit, regression, integration, and tests/obs/ instrumentation tests
+  - test_product_fidelity.py       Product-fidelity, variant matching, CFG/Tavily, critic tests
+  - test_theme_image_counts.py     Even split, theme enforcement, interactive prompt tests
+  - test_shopify_scraper_fallback.py
+  - test_creative_schema.py
+  - test_video_prompt_budget.py
+  - test_cancel_timeout.py
+  - test_concurrent_checkpoint.py
+  - test_empty_video_retry.py
+  - test_gpu_scheduler.py / test_priority.py / test_priority_lock.py
+  - test_review_decisions.py
+  - tests/obs/                     Fake ComfyUI/nvidia-smi differential & trace tests
+
+(Note: legacy scripts/test_live.py, test_pipeline_live.py, and
+test_full_pipeline_live.py referenced in older docs are no longer in scripts/;
+use main.py and scripts/run_batch.py with --stop-after instead.)
+
+
+15. RECENT PRODUCT-FIDELITY & USABILITY CHANGES
+-----------------------------------------------
+
+- Research extracts gallery images from rendered <img>/<picture>/srcset tags,
+  filters beacons/icons/banners, scores exact variant slugs (e.g.
+  1000013435909-black-black) above other color swatches, attempts full-res CDN
+  URLs by stripping /cdn-cgi/image/.../, downloads ref.<ext>, and runs a
+  vision pass to populate color/pattern/fit/visual_description.
+- Creative Strategy and Prompt Generation receive locked ProductResearch
+  attributes; raw source_url is stripped from Prompt Gen so stale URL slugs
+  (e.g. "Beige" on a "Black" SKU) cannot leak.
+- Prompt Gen keeps image prompts ~40-65 words, uses positive "plain solid
+  unprinted" phrasing, removes chest-patch-inducing negative terms ("graphic
+  print", "pattern", "brand mark"), bans mirrors/neon/signage/murals, logs
+  primary->fallback errors, and bounds concurrency with Semaphore(2).
+- Image Generation appends style_notes (previously dropped), strips leading
+  "no " prefixes in negative prompts, and uses CFG 5.0 (down from 7.0).
+- Image Selection prepends ref.<ext> when available, passes product specs and
+  target prompt, prioritizes product fidelity (<40 on wrong color/gender/cut,
+  logos/prints, or artifacts), guards against off-by-one reference scoring,
+  and raises threshold from 55 to 65.
+- Tavily market research is gated off by default via
+  enable_tavily_market_research=False.
+- run_batch.py accepts/prompts for --themes and --images, evenly distributing
+  images across themes via distribute_total().
+
+
+16. KNOWN GAPS TO REVISIT
+-------------------------
+
+- Pure txt2img in Agent 4: on 6 GB VRAM with core ComfyUI nodes only, SDXL
+  cannot copy exact SKU pixels/stitching into a brand-new lifestyle scene.
+  True pixel-level fidelity requires IP-Adapter SDXL (heavier on 6 GB VRAM),
+  segmentation + background inpainting, or a hosted virtual-try-on/edit API.
+- Small local vision critic (qwen3.5:4b): can still be over-lenient or miss
+  subtle defects (logos, anatomy, reflections) compared to larger VLMs.
+- Review pagination (Agent 1): "load more" review pagination is not clicked.
+- Anti-bot pages (Agent 1): non-Shopify bot protection (Akamai, PerimeterX,
+  Cloudflare Bot Management, DataDome) can still fail or block scraping.
+- Cross-run market-context caching (Agent 2): cached in state per invoke only,
+  not persisted to disk across separate process runs.
+- Typographic character normalization (Agent 2): smart quotes/hyphens/emoji
+  from gpt-oss-120b are not normalized.
+- Rate-limit-aware backoff (Agents 2 & 3): primary-model failures fall back
+  immediately without distinguishing 429 rate limits for retry-after backoff.
+- Generalizing lazy-load escalation beyond reviews (Agent 1).
+- Prompt Generation model choice (Agent 3): inherited placeholder, not yet
+  benchmarked with its own multi-model comparison.
+- Image/video aspect ratio mismatch (Agents 3 & 6): social ratios (4:5, 9:16)
+  vs fixed 720x480 landscape CogVideoX output (workflow currently has
+  resize_keep_proportion=false, stretching non-3:2 inputs).
+- ComfyUI timeout tuning & interrupt verification on target ComfyUI 0.28.0.
+- Observability limits: no live per-step websocket progress, no Windows GPU
+  Process Memory split (Ollama vs ComfyUI), no dollar cost pricing, separate
+  batch/video traces joined only by URL/product metadata.
+- Cross-agent regeneration loop (Agent 5 -> Agent 4): below-threshold picks
+  are flagged rather than automatically regenerated.
+- Video-quality critic (post-Agent 6): deferred, not yet built.
+- LangGraph streaming-to-UI / pre-generation HITL gates inside graph nodes.
