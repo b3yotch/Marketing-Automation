@@ -37,6 +37,31 @@ class Settings(BaseSettings):
     # .env to re-enable for ad-copy-heavy runs.
     enable_tavily_market_research: bool = False
 
+    # External API rate limiting + explicit retry/backoff (app/core/rate_limit.py).
+    # Limits are PER MODEL (Groq) and per key (Tavily); 0 disables that limit. The Groq
+    # defaults are the LOWEST numbers Groq publishes for gpt-oss-120b/20b on the free plan
+    # (its docs showed 10 and 30 requests/min on different pages; tokens/min is 8K): too
+    # low if you are on a paid plan, too high never. Read your real numbers at
+    # console.groq.com/settings/limits and set them here. Groq counts tokens/min as input +
+    # output; a call reserves an estimate (prompt chars/4 + max_tokens) and is settled to the
+    # reported usage afterwards, so the reservation does not over-throttle.
+    api_rate_limiting: bool = True
+    groq_requests_per_minute: int = 10
+    groq_tokens_per_minute: int = 8000
+    groq_max_in_flight: int = 2
+    # Tavily publishes 100 requests/min for a development key, 1,000 for production.
+    tavily_requests_per_minute: int = 100
+    tavily_max_in_flight: int = 4
+    # Retry policy for 429 / timeouts / connection errors / 5xx (anything else fails at once).
+    # Delays double from the base up to the cap, with jitter; a 429's Retry-After is a floor.
+    # A single wait longer than api_retry_max_wait_seconds (a daily quota, say) is never
+    # slept: the call fails immediately so the node can fall back to another model, whose
+    # quota is separate.
+    api_retry_max_attempts: int = 4
+    api_retry_base_seconds: float = 2.0
+    api_retry_cap_seconds: float = 30.0
+    api_retry_max_wait_seconds: float = 90.0
+
     # Scraper
     scrape_timeout_ms: int = 30000
     nav_attempt_timeout_ms: int = 10000

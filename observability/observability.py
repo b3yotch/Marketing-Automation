@@ -340,6 +340,8 @@ class _OpenStage:
         self.sampler = sampler
         self.usage = usage  # StageUsage: ComfyUI jobs run inside this stage
         self.meta: dict = {}  # extra stage metadata set after begin_stage (see set_stage_meta)
+        self.counters: dict[str, float] = {}  # incremented by obs.count() while the stage runs
+        self.counters_lock = threading.Lock()
 
 
 
@@ -424,9 +426,11 @@ def begin_stage(trace: Optional[TraceHandle], stage: str, **input_data: Any) -> 
             sampler = _Sampler(_sample_interval())
             sampler.start()
         usage = StageUsage()
-        trace.open_spans[stage] = _OpenStage(span, sampler, usage)
+        opened_stage = _OpenStage(span, sampler, usage)
+        trace.open_spans[stage] = opened_stage
         _active_parent.set(span)
         _active_usage.set(usage)
+        _active_counters.set(opened_stage)
     except Exception as exc:
         print(f"[observability] failed to begin stage '{stage}': {exc}")
 
@@ -470,6 +474,10 @@ def log_stage(
             except Exception as exc:
                 print(f"[observability] failed to summarise usage for '{stage}': {exc}")
         has_jobs = bool(usage_summary.get("jobs") or usage_summary.get("jobs_unreconciled"))
+        counters: dict[str, float] = {}
+        if opened is not None:
+            with opened.counters_lock:
+                counters = dict(opened.counters)
 
         span.update(
             output={"ok": ok, **(extra or {})},
@@ -478,6 +486,7 @@ def log_stage(
                 "elapsed_seconds": round(float(elapsed_seconds), 2),
                 **resources,
                 **(opened.meta if opened is not None else {}),
+                **({"counters": counters} if counters else {}),
                 **({"comfy": usage_summary} if has_jobs else {}),
             },
             level="DEFAULT" if ok else "ERROR",
@@ -487,6 +496,9 @@ def log_stage(
         if opened is not None:
             _active_parent.set(None)
             _active_usage.set(None)
+            _active_counters.set(None)
+            for counter, value in counters.items():
+                score_trace(trace, f"{counter}:{stage}", round(value, 1))
 
         if has_jobs:
             trace.usage_by_stage[stage] = usage_summary
@@ -570,6 +582,7 @@ def finish_trace(
     finally:
         _active_parent.set(None)
         _active_usage.set(None)
+        _active_counters.set(None)
 
 
 def set_stage_meta(trace: Optional[TraceHandle], stage: str, **meta: Any) -> None:
@@ -611,6 +624,7 @@ def abort_trace(trace: Optional[TraceHandle], reason: str = "interrupted") -> No
     finally:
         _active_parent.set(None)
         _active_usage.set(None)
+        _active_counters.set(None)
     flush()
 
 
@@ -1202,6 +1216,25 @@ class StageUsage:
 
 # The accumulator of the stage currently running (see begin_stage).
 _active_usage: contextvars.ContextVar[Any] = contextvars.ContextVar("obs_active_usage", default=None)
+# The counters of the stage currently running (see count()).
+_active_counters: contextvars.ContextVar[Any] = contextvars.ContextVar("obs_active_counters", default=None)
+
+
+def count(name: str, amount: float = 1) -> None:
+    """
+    Adds `amount` to a named counter of the stage that is running. At the end of the stage
+    the totals land in the stage span's metadata (`counters`) and as trace scores
+    `<name>:<stage>`. Used for things worth seeing per stage that are not a call of their
+    own, e.g. API retries and time spent in rate-limit waits. A no-op with no active stage;
+    never raises.
+    """
+    try:
+        opened = _active_counters.get()
+        if opened is not None:
+            with opened.counters_lock:
+                opened.counters[name] = opened.counters.get(name, 0) + amount
+    except Exception:
+        pass
 
 
 def _clean_params(params: dict | None) -> dict | None:

@@ -16,16 +16,28 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import re
 from pathlib import Path
 from typing import Type, TypeVar
 
 import ollama
-from groq import AsyncGroq, RateLimitError
+from groq import APIConnectionError, APIStatusError, AsyncGroq, InternalServerError, RateLimitError
 from pydantic import BaseModel
 
 from observability import observability as obs
 from app.core.config import settings
+from app.core.rate_limit import (
+    CallStats,
+    RetriesExhausted,
+    RetryPolicy,
+    call_with_backoff,
+    classify_http_error,
+    get_limiter,
+    retry_after_from_response,
+)
+
+log = logging.getLogger("llm")
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -45,6 +57,129 @@ class LLMRateLimitError(LLMExtractionError):
     instead of retrying instantly. See structured_chat_groq_vision's
     docstring.
     """
+
+
+# ---------------------------------------------------------------------------
+# Groq rate limiting + explicit retry (policy lives in app/core/rate_limit.py).
+#
+# The SDK client is built with max_retries=0: its own silent retries (two, with a short
+# backoff) would otherwise sit underneath ours and hide how many attempts a call really took.
+# A call now (1) reserves capacity on a per-model limiter so it is not sent into a limit it
+# would hit, (2) retries 429 / timeouts / connection errors / 5xx with jittered exponential
+# backoff, honouring Retry-After, and (3) when it still fails raises LLMRateLimitError (for a
+# rate limit - a subclass of LLMExtractionError, so the nodes' fallback-model logic is
+# unchanged) or LLMExtractionError. A 400 (e.g. json_validate_failed) is deterministic, so it
+# is not retried.
+# ---------------------------------------------------------------------------
+
+
+def _groq_policy() -> RetryPolicy:
+    return RetryPolicy(
+        max_attempts=max(1, settings.api_retry_max_attempts),
+        base_s=settings.api_retry_base_seconds,
+        cap_s=settings.api_retry_cap_seconds,
+        max_wait_s=settings.api_retry_max_wait_seconds,
+    )
+
+
+def _groq_limiter(model: str):
+    """One limiter per model, shared by every product in the process (Groq's limits are
+    per model, so the fallback model has its own budget). None when limiting is off."""
+    if not settings.api_rate_limiting:
+        return None
+    return get_limiter(
+        f"groq:{model}",
+        rpm=settings.groq_requests_per_minute,
+        tpm=settings.groq_tokens_per_minute,
+        max_wait_s=settings.api_retry_max_wait_seconds,
+        max_in_flight=settings.groq_max_in_flight,
+    )
+
+
+def _estimate_tokens(messages: list[dict], max_tokens: int) -> int:
+    """Rough tokens/min reservation: ~4 characters per prompt token, plus the whole completion
+    budget (settled to the real usage afterwards). Images are counted at a flat 1,000 each -
+    a guess; the settle step corrects it."""
+    chars, images = 0, 0
+    for m in messages:
+        content = m.get("content")
+        if isinstance(content, str):
+            chars += len(content)
+        elif isinstance(content, list):
+            for part in content:
+                if part.get("type") == "text":
+                    chars += len(part.get("text", ""))
+                elif part.get("type") == "image_url":
+                    images += 1
+    return chars // 4 + images * 1000 + int(max_tokens)
+
+
+def _groq_classify(exc: BaseException):
+    if isinstance(exc, RateLimitError):
+        return "rate_limit", retry_after_from_response(getattr(exc, "response", None))
+    if isinstance(exc, (APIConnectionError, InternalServerError)):  # APITimeoutError is a connection error
+        return "transient", None
+    if isinstance(exc, APIStatusError):
+        return classify_http_error(exc)  # 408/409/5xx retry; other 4xx are final
+    return "fatal", None
+
+
+def _on_groq_retry(model: str):
+    def hook(kind: str, delay_s: float, attempt: int) -> None:
+        log.warning(
+            "Groq %s for %s: retry %d in %.1fs",
+            "rate limit (429)" if kind == "rate_limit" else "error",
+            model,
+            attempt,
+            delay_s,
+        )
+        obs.count("api_retries")
+        if kind == "rate_limit":
+            obs.count("rate_limit_retries")
+
+    return hook
+
+
+def _record_call_stats(gen, stats: CallStats) -> None:
+    """Attempts/waits on the generation, and the stage-level counters that become scores."""
+    gen.record(metadata=stats.as_metadata())
+    if stats.backoff_ms:
+        obs.count("api_backoff_ms", stats.backoff_ms)
+    if stats.limiter_wait_ms:
+        obs.count("api_limiter_wait_ms", stats.limiter_wait_ms)
+
+
+async def _groq_create(client, *, model: str, messages: list[dict], max_tokens: int, gen, **kwargs):
+    """One Groq chat completion under the limiter + retry policy. Returns the response."""
+    limiter = _groq_limiter(model)
+    try:
+        response, stats, reservation = await call_with_backoff(
+            lambda: client.chat.completions.create(model=model, messages=messages, max_tokens=max_tokens, **kwargs),
+            limiter=limiter,
+            policy=_groq_policy(),
+            classify=_groq_classify,
+            tokens=_estimate_tokens(messages, max_tokens),
+            on_retry=_on_groq_retry(model),
+        )
+    except RetriesExhausted as ex:
+        _record_call_stats(gen, ex.stats)
+        gen.record(metadata={"gave_up": ex.kind})
+        if ex.kind == "rate_limit":
+            raise LLMRateLimitError(
+                f"Groq rate limit for model {model!r} after {ex.stats.attempts} attempt(s)"
+                + (f" (retry-after {ex.retry_after_s:.0f}s)" if ex.retry_after_s else "")
+                + f": {ex.last}"
+            ) from ex.last
+        raise LLMExtractionError(
+            f"Groq API call failed for model {model!r} after {ex.stats.attempts} attempt(s): {ex.last}"
+        ) from ex.last
+    except Exception as exc:  # noqa: BLE001 - a non-retryable error (bad request, auth): fall back, do not retry
+        raise LLMExtractionError(f"Groq API call failed for model {model!r}: {exc}") from exc
+    _record_call_stats(gen, stats)
+    total = getattr(getattr(response, "usage", None), "total_tokens", None)
+    if reservation is not None and isinstance(total, int):
+        reservation.settle(total)  # replace the estimate with what Groq says the call used
+    return response
 
 
 # ---------------------------------------------------------------------------
@@ -484,7 +619,7 @@ async def structured_chat_groq(
     json_schema support before relying on this for a new model - schema
     enforcement strength has varied by model even within one provider.
     """
-    client = AsyncGroq(api_key=settings.groq_api_key)
+    client = AsyncGroq(api_key=settings.groq_api_key, max_retries=0)  # retries are ours (see above)
 
     messages = [
         {"role": "system", "content": system_prompt},
@@ -498,22 +633,21 @@ async def structured_chat_groq(
         input=messages,
         model_parameters={"temperature": temperature, "max_tokens": settings.groq_max_tokens},
     ) as gen:
-        try:
-            response = await client.chat.completions.create(
-                model=model,
-                messages=messages,
-                temperature=temperature,
-                max_tokens=settings.groq_max_tokens,
-                response_format={
-                    "type": "json_schema",
-                    "json_schema": {
-                        "name": schema.__name__,
-                        "schema": schema.model_json_schema(),
-                    },
+        response = await _groq_create(
+            client,
+            model=model,
+            messages=messages,
+            max_tokens=settings.groq_max_tokens,
+            gen=gen,
+            temperature=temperature,
+            response_format={
+                "type": "json_schema",
+                "json_schema": {
+                    "name": schema.__name__,
+                    "schema": schema.model_json_schema(),
                 },
-            )
-        except Exception as exc:  # noqa: BLE001 - network/API errors also need to trigger fallback in nodes.py
-            raise LLMExtractionError(f"Groq API call failed for model {model!r}: {exc}") from exc
+            },
+        )
 
         raw_content = response.choices[0].message.content or ""
 
@@ -564,7 +698,7 @@ async def structured_chat_groq_vision(
     this function does not enforce a limit itself, since the true limit is
     a property of the model, not of this call.
     """
-    client = AsyncGroq(api_key=settings.groq_api_key)
+    client = AsyncGroq(api_key=settings.groq_api_key, max_retries=0)  # retries are ours (see above)
 
     content: list[dict] = [{"type": "text", "text": user_prompt}]
     for path in image_paths:
@@ -591,30 +725,26 @@ async def structured_chat_groq_vision(
         model_parameters={"temperature": temperature, "max_tokens": max_tokens},
         metadata={"n_images": len(image_paths), "images": [Path(p).name for p in image_paths]},
     ) as gen:
-        try:
-            response = await client.chat.completions.create(
-                model=model,
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": content},
-                ],
-                temperature=temperature,
-                max_tokens=max_tokens,
-                response_format={
-                    "type": "json_schema",
-                    "json_schema": {
-                        "name": schema.__name__,
-                        "schema": schema.model_json_schema(),
-                    },
+        # A rate limit still surfaces as LLMRateLimitError (see its docstring), but only after
+        # the explicit backoff below has been exhausted rather than on the first 429.
+        response = await _groq_create(
+            client,
+            model=model,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": content},
+            ],
+            max_tokens=max_tokens,
+            gen=gen,
+            temperature=temperature,
+            response_format={
+                "type": "json_schema",
+                "json_schema": {
+                    "name": schema.__name__,
+                    "schema": schema.model_json_schema(),
                 },
-            )
-        except RateLimitError as exc:
-            # Caught separately from the generic Exception branch below - see
-            # LLMRateLimitError's docstring for why this needs to be
-            # distinguishable to callers, not just another LLMExtractionError.
-            raise LLMRateLimitError(f"Groq vision API rate limit hit for model {model!r}: {exc}") from exc
-        except Exception as exc:  # noqa: BLE001 - network/API errors also need to trigger fallback in nodes.py
-            raise LLMExtractionError(f"Groq vision API call failed for model {model!r}: {exc}") from exc
+            },
+        )
 
         raw_content = response.choices[0].message.content or ""
 
